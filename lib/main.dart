@@ -511,7 +511,8 @@ class _CameraScreenState extends State<CameraScreen> {
           lx = 1.0 - lm.y;
           ly = 1.0 - lm.x;
         } else {
-          lx = lm.y;
+          // 🆕 back camera: same mapping as the Signify app
+          lx = 1.0 - lm.y;
           ly = lm.x;
         }
         frame[base + 0] = lx;
@@ -689,12 +690,19 @@ class _CameraScreenState extends State<CameraScreen> {
   ) async {
     String? localError;
     try {
+      // 🆕 ASPECT FIX (same as Signify app): the sensor frame is W x H
+      // (landscape), so after rotating upright the image is H wide x W tall and
+      // y is measured in a different unit than x. Training faces came from
+      // SQUARE images, so put x and y on one scale: multiply upright y by W/H.
+      // Crop box, landmarks and engineered features all use this space.
+      final double aspect = image.width / image.height;
+
       final preview = <Landmark>[];
       for (final lm in faceLandmarks) {
         if (_isFrontCamera) {
-          preview.add(Landmark(lm.y, 1.0 - lm.x, lm.z));
+          preview.add(Landmark(lm.y, (1.0 - lm.x) * aspect, lm.z));
         } else {
-          preview.add(Landmark(1.0 - lm.y, lm.x, lm.z));
+          preview.add(Landmark(1.0 - lm.y, lm.x * aspect, lm.z));
         }
       }
 
@@ -709,8 +717,10 @@ class _CameraScreenState extends State<CameraScreen> {
 
       final double x0 = (cx - size * 0.50).clamp(0.0, 1.0);
       final double x1 = (cx + size * 0.50).clamp(0.0, 1.0);
-      final double y0 = (cy - size * 0.65).clamp(0.0, 1.0);
-      final double y1 = (cy + size * 0.35).clamp(0.0, 1.0);
+      // isotropic y spans 0..aspect; the crop function expects the frame's own
+      // normalised y (0..1), so divide back by aspect.
+      final double y0 = (cy - size * 0.65).clamp(0.0, aspect) / aspect;
+      final double y1 = (cy + size * 0.35).clamp(0.0, aspect) / aspect;
 
       final yPlane = image.planes[0];
       final raw = await compute(_extractFaceCropInBackground, {
