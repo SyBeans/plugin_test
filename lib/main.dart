@@ -54,6 +54,18 @@ const int kUIThrottleMs = 80; // max ~12.5 UI updates/sec
 const int kSignSkipEmotionBufferThreshold =
     4; // skip emotion when buffer >= this
 
+// 🧪 TEST SWITCHES — BASELINE = kInlineFaceCrop false, kRepaintBoundary false,
+// kGhostFilter false, kHandDetectionConfidence 0.3 (and kSignCpuThreads 0 in
+// sign_model_service.dart). Flip ONE at a time, then stop + run again.
+const bool kInlineFaceCrop = true; // crop on main isolate instead of compute()
+const bool kRepaintBoundary = true; // isolate landmark painting
+const bool kGhostFilter = true; // stricter 2nd-hand checks + confirmation
+const double kHandDetectionConfidence = 0.45; // was 0.3
+const double kGhostMinSpan = 0.03; // min wrist→middle-MCP distance
+const double kGhostMinRatio = 0.5; // 2nd hand size vs 1st hand size
+const double kGhostMaxRatio = 2.0;
+const int kGhostConfirmFrames = 3; // callbacks in a row to confirm / drop
+
 class Landmark {
   final double x, y, z;
   Landmark(double? x, double? y, double? z)
@@ -173,6 +185,13 @@ class _CameraScreenState extends State<CameraScreen> {
   // 🆕 UI throttle
   int _lastUIUpdateMs = 0;
 
+  // 🧪 Test counters (ghost-hand filter + sign timing)
+  int _secondOkStreak = 0;
+  int _secondMissStreak = 0;
+  bool _secondHandActive = false;
+  int _ghostRejectedCount = 0;
+  int _lastSignMs = 0;
+
   // 🆕 Debug strip expand/collapse
   bool _debugExpanded = false;
 
@@ -247,6 +266,16 @@ class _CameraScreenState extends State<CameraScreen> {
     _initializeCamera();
   }
 
+  // Distance from wrist (0) to middle-finger base (9) — a rough hand size.
+  double _handSpan(List<dynamic> lm) {
+    final double dx = lm[0].x - lm[9].x;
+    final double dy = lm[0].y - lm[9].y;
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
+  Widget _maybeBoundary(Widget w) =>
+      kRepaintBoundary ? RepaintBoundary(child: w) : w;
+
   Future<void> _loadModels() async {
     try {
       await _signService.load();
@@ -302,28 +331,71 @@ class _CameraScreenState extends State<CameraScreen> {
     _faceDetector ??= await FaceDetector.create();
     _handPlugin ??= HandLandmarkerPlugin.create(
       numHands: 2,
-      minHandDetectionConfidence: 0.3,
+      minHandDetectionConfidence: kHandDetectionConfidence,
       delegate: HandLandmarkerDelegate.gpu,
     );
 
     _handSub ??= _handPlugin!.landmarkStream.listen((hands) {
       final lms = <Landmark>[];
       if (hands.isNotEmpty) {
-        for (final lm in hands[0].landmarks) {
+        final h0 = hands[0].landmarks;
+        for (final lm in h0) {
           lms.add(Landmark(lm.x, lm.y, lm.z));
         }
+
+        bool addSecond = false;
         if (hands.length > 1) {
-          final h1Wrist = hands[0].landmarks[0];
-          final h2Wrist = hands[1].landmarks[0];
-          final dx = h1Wrist.x - h2Wrist.x;
-          final dy = h1Wrist.y - h2Wrist.y;
-          final dist = math.sqrt(dx * dx + dy * dy);
-          if (dist > 0.12) {
-            for (final lm in hands[1].landmarks) {
-              lms.add(Landmark(lm.x, lm.y, lm.z));
+          final h1 = hands[1].landmarks;
+          final double dx = h0[0].x - h1[0].x;
+          final double dy = h0[0].y - h1[0].y;
+          final double dist = math.sqrt(dx * dx + dy * dy);
+
+          if (!kGhostFilter) {
+            addSecond = dist > 0.12; // old behaviour
+          } else {
+            final double s0 = _handSpan(h0);
+            final double s1 = _handSpan(h1);
+            final double ratio = (s0 > 0 && s1 > 0) ? s1 / s0 : 0.0;
+            final bool ok =
+                dist > 0.12 &&
+                s1 > kGhostMinSpan &&
+                ratio > kGhostMinRatio &&
+                ratio < kGhostMaxRatio;
+            if (ok) {
+              _secondOkStreak++;
+              _secondMissStreak = 0;
+            } else {
+              _secondMissStreak++;
+              _secondOkStreak = 0;
             }
+            if (!_secondHandActive && _secondOkStreak >= kGhostConfirmFrames) {
+              _secondHandActive = true;
+            }
+            if (_secondHandActive && _secondMissStreak >= kGhostConfirmFrames) {
+              _secondHandActive = false;
+            }
+            // Once confirmed, only the basic distance check is needed, so a
+            // real second hand does not flicker out for one odd frame.
+            addSecond = _secondHandActive && dist > 0.12;
+          }
+          if (!addSecond) _ghostRejectedCount++;
+        } else if (kGhostFilter) {
+          _secondMissStreak++;
+          _secondOkStreak = 0;
+          if (_secondMissStreak >= kGhostConfirmFrames) {
+            _secondHandActive = false;
           }
         }
+
+        if (addSecond) {
+          for (final lm in hands[1].landmarks) {
+            lms.add(Landmark(lm.x, lm.y, lm.z));
+          }
+        }
+      } else {
+        _secondOkStreak = 0;
+        _secondMissStreak = 0;
+        _secondHandActive = false;
       }
       _lastHandLandmarks = lms;
       if (lms.length >= 21) {
@@ -605,7 +677,9 @@ class _CameraScreenState extends State<CameraScreen> {
       sequence.add(frame);
     }
 
+    final signSw = Stopwatch()..start();
     final result = _signService.predict(sequence);
+    _lastSignMs = signSw.elapsedMilliseconds;
     if (result == null) return;
 
     final (label, conf, probs) = result;
@@ -723,7 +797,7 @@ class _CameraScreenState extends State<CameraScreen> {
       final double y1 = (cy + size * 0.35).clamp(0.0, aspect) / aspect;
 
       final yPlane = image.planes[0];
-      final raw = await compute(_extractFaceCropInBackground, {
+      final cropArgs = <String, dynamic>{
         'bytes': yPlane.bytes,
         'width': image.width,
         'height': image.height,
@@ -734,7 +808,10 @@ class _CameraScreenState extends State<CameraScreen> {
         'y0': y0,
         'y1': y1,
         'isFrontCamera': _isFrontCamera,
-      });
+      };
+      final List<double> raw = kInlineFaceCrop
+          ? _extractFaceCropInBackground(cropArgs)
+          : await compute(_extractFaceCropInBackground, cropArgs);
 
       double rawMean = 0.0;
       for (double v in raw) {
@@ -910,16 +987,18 @@ class _CameraScreenState extends State<CameraScreen> {
           ),
           if (_showOverlay && _lastResult != null)
             Positioned.fill(
-              child: CustomPaint(
-                painter: LandmarkPainter(
-                  faceLandmarks: _lastResult!.faceLandmarks,
-                  handLandmarks: _lastResult!.handLandmarks,
-                  previewSize: ctrl.value.previewSize!,
-                  mirror: _isFrontCamera,
-                  isFrontCamera: _isFrontCamera,
-                  sensorOrientation: _currentCamera.sensorOrientation,
-                  showFullHand: _signUsesGpu,
-                  faceIsGreen: _emotionUsesGpu,
+              child: _maybeBoundary(
+                CustomPaint(
+                  painter: LandmarkPainter(
+                    faceLandmarks: _lastResult!.faceLandmarks,
+                    handLandmarks: _lastResult!.handLandmarks,
+                    previewSize: ctrl.value.previewSize!,
+                    mirror: _isFrontCamera,
+                    isFrontCamera: _isFrontCamera,
+                    sensorOrientation: _currentCamera.sensorOrientation,
+                    showFullHand: _signUsesGpu,
+                    faceIsGreen: _emotionUsesGpu,
+                  ),
                 ),
               ),
             ),
@@ -1317,6 +1396,14 @@ class _CameraScreenState extends State<CameraScreen> {
           Text(
             'Latency: ${_lastResult?.inferenceTimeMs ?? 0} ms',
             style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+          Text(
+            'Sign infer: $_lastSignMs ms',
+            style: const TextStyle(color: Colors.cyanAccent, fontSize: 12),
+          ),
+          Text(
+            '👻 2nd rejected: $_ghostRejectedCount',
+            style: const TextStyle(color: Colors.orangeAccent, fontSize: 12),
           ),
           Text(
             'Frame: $_frameSize',
