@@ -66,6 +66,23 @@ const double kGhostMinRatio = 0.5; // 2nd hand size vs 1st hand size
 const double kGhostMaxRatio = 2.0;
 const int kGhostConfirmFrames = 3; // callbacks in a row to confirm / drop
 
+// 🧪 BACK-CAMERA TESTS ─────────────────────────────────────────────────────
+// Back-camera hand mapping. TESTED on device: the mirrored mapping
+// (lx = lm.y) breaks back-camera signs; the unmirrored one (lx = 1 - lm.y) is
+// the correct one. Keep false. The "MIRROR" chip can still flip it live for
+// comparison (back camera only).
+const bool kMirrorBackCameraHands = false;
+
+// Back camera is wide-angle: the signer looks small compared with the webcam
+// training data. Zoom in so hand size / position resemble the training framing.
+// Change live with the Z chips (back camera only).
+const double kBackCamZoom = 1.0; // tested: back cam works at 1.0x and up
+const List<double> kBackCamZoomSteps = [1.0, 1.5, 1.8, 2.2, 2.6, 3.0];
+
+// Log hand span + wrist position every ~15 hand frames so FRONT and BACK
+// can be compared in the console. Set false when done testing.
+const bool kLogHandSpan = true;
+
 class Landmark {
   final double x, y, z;
   Landmark(double? x, double? y, double? z)
@@ -207,6 +224,13 @@ class _CameraScreenState extends State<CameraScreen> {
   String _previewSize = '?';
   String _frameSize = '?';
 
+  // 🧪 Back-camera test state
+  double _backZoom = kBackCamZoom;
+  bool _mirrorBack = kMirrorBackCameraHands;
+  String _zoomInfo = '—';
+  double _spanNow =
+      0.0; // wrist→middle-MCP distance of hand 0 (portrait coords)
+
   final SignModelService _signService = SignModelService();
   final EmotionModelService _emotionService = EmotionModelService();
   bool _modelsReady = false;
@@ -323,6 +347,9 @@ class _CameraScreenState extends State<CameraScreen> {
       return;
     }
 
+    // 🧪 Back camera: zoom in to match the webcam training framing.
+    await _applyBackZoom();
+
     final pv = _controller!.value.previewSize;
     final previewStr = pv == null
         ? 'null'
@@ -418,6 +445,43 @@ class _CameraScreenState extends State<CameraScreen> {
       });
     }
     _controller!.startImageStream(_processCameraImage);
+  }
+
+  // 🧪 Zoom only the back camera; front stays 1.0x (it already works).
+  Future<void> _applyBackZoom() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    try {
+      final minZ = await c.getMinZoomLevel();
+      final maxZ = await c.getMaxZoomLevel();
+      final target = _isFrontCamera ? 1.0 : _backZoom;
+      final z = target.clamp(minZ, maxZ).toDouble();
+      await c.setZoomLevel(z);
+      _zoomInfo =
+          '${z.toStringAsFixed(2)}x (${minZ.toStringAsFixed(1)}–${maxZ.toStringAsFixed(1)})';
+      debugPrint(
+        '🔍 ZOOM ${_isFrontCamera ? "FRONT" : "BACK"}: $_zoomInfo '
+        'sensorOrientation=${c.description.sensorOrientation}',
+      );
+    } catch (e) {
+      _zoomInfo = 'failed';
+      debugPrint('⚠️ ZOOM failed: $e');
+    }
+  }
+
+  Future<void> _setBackZoom(double z) async {
+    _backZoom = z;
+    _resetSignStream(); // hand scale changes abruptly with zoom
+    await _applyBackZoom();
+    if (mounted) setState(() {});
+  }
+
+  void _toggleMirrorBack() {
+    setState(() {
+      _mirrorBack = !_mirrorBack;
+      _resetSignStream();
+    });
+    debugPrint('🪞 MIRROR BACK = $_mirrorBack');
   }
 
   Future<void> _cycleResolution() async {
@@ -572,6 +636,19 @@ class _CameraScreenState extends State<CameraScreen> {
     }
     _signNoHandFrames = 0;
 
+    // 🧪 Hand size / wrist position — compare FRONT vs BACK (and per zoom).
+    if (_lastHandLandmarks.length >= 21) {
+      final h0 = _lastHandLandmarks.sublist(0, 21);
+      _spanNow = _handSpan(h0);
+      if (kLogHandSpan && _processFrameCounter % 15 == 0) {
+        debugPrint(
+          '📏 SPAN ${_isFrontCamera ? "FRONT" : "BACK ${_backZoom.toStringAsFixed(1)}x mirror=$_mirrorBack"}: '
+          '${_spanNow.toStringAsFixed(3)}  '
+          'wrist=(${h0[0].x.toStringAsFixed(2)},${h0[0].y.toStringAsFixed(2)})',
+        );
+      }
+    }
+
     final frame = List<double>.filled(kSignFeaturesPerFrame, 0.0);
     final handCount = _lastHandLandmarks.length ~/ 21;
     for (int h = 0; h < math.min(handCount, 2); h++) {
@@ -582,8 +659,12 @@ class _CameraScreenState extends State<CameraScreen> {
         if (_isFrontCamera) {
           lx = 1.0 - lm.y;
           ly = 1.0 - lm.x;
+        } else if (_mirrorBack) {
+          // back camera MIRRORED (tested: breaks signs — comparison only)
+          lx = lm.y;
+          ly = lm.x;
         } else {
-          // 🆕 back camera: same mapping as the Signify app
+          // back camera UNMIRRORED (tested: correct mapping)
           lx = 1.0 - lm.y;
           ly = lm.x;
         }
@@ -1369,6 +1450,31 @@ class _CameraScreenState extends State<CameraScreen> {
     );
   }
 
+  // 🧪 Small tappable pill used for the zoom / mirror test controls.
+  Widget _testChip(String label, bool selected, VoidCallback? onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? Colors.cyanAccent.withOpacity(0.85)
+              : Colors.white.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.black : Colors.white,
+            fontSize: 10,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildStats() {
     final resOption = kResolutionOptions[_resIndex];
     return Container(
@@ -1409,6 +1515,15 @@ class _CameraScreenState extends State<CameraScreen> {
             'Frame: $_frameSize',
             style: const TextStyle(color: Colors.white70, fontSize: 10),
           ),
+          // 🧪 Hand size readout — compare FRONT vs BACK / each zoom.
+          Text(
+            '📏 Span ${_isFrontCamera ? "F" : "B"}: ${_spanNow.toStringAsFixed(3)}',
+            style: const TextStyle(
+              color: Colors.yellowAccent,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
           const SizedBox(height: 6),
           InkWell(
             onTap: _isSwitching ? null : _cycleResolution,
@@ -1436,6 +1551,36 @@ class _CameraScreenState extends State<CameraScreen> {
               ),
             ),
           ),
+          // 🧪 BACK-CAMERA TEST CONTROLS (zoom + mirror)
+          if (!_isFrontCamera) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Zoom: $_zoomInfo',
+              style: const TextStyle(color: Colors.white70, fontSize: 10),
+            ),
+            const SizedBox(height: 4),
+            SizedBox(
+              width: 170,
+              child: Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  for (final z in kBackCamZoomSteps)
+                    _testChip(
+                      '${z.toStringAsFixed(1)}x',
+                      (_backZoom - z).abs() < 0.01,
+                      _isSwitching ? null : () => _setBackZoom(z),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+            _testChip(
+              _mirrorBack ? 'MIRROR: ON' : 'MIRROR: OFF',
+              _mirrorBack,
+              _toggleMirrorBack,
+            ),
+          ],
         ],
       ),
     );
