@@ -732,16 +732,48 @@ class _CameraScreenState extends State<CameraScreen> {
     final int tMax = _signBuffer.last.key;
     if (tMax <= tMin) return;
 
+    // 🆕 Linear interpolation in time (was nearest-frame). At ~12 fps a sign has
+    // few real frames, and nearest-frame repeats them, which makes the motion
+    // features step-like. Interpolating gives the smooth motion the model trained on.
+    // A hand slot that is missing (all zeros) in either neighbour frame is NOT
+    // blended (that would drag landmarks toward 0); the nearer frame is used.
+    bool slotEmpty(List<double> f, int h) {
+      for (int k = h * 63; k < h * 63 + 63; k++) {
+        if (f[k] != 0.0) return false;
+      }
+      return true;
+    }
+
     final List<List<double>> sampled = [];
-    int bufIdx = 0;
+    int lo = 0;
     for (int i = 0; i < 30; i++) {
       final targetTs = tMin + ((tMax - tMin) * i / 29).round();
-      while (bufIdx < _signBuffer.length - 1 &&
-          (_signBuffer[bufIdx + 1].key - targetTs).abs() <
-              (_signBuffer[bufIdx].key - targetTs).abs()) {
-        bufIdx++;
+      while (lo < _signBuffer.length - 2 &&
+          _signBuffer[lo + 1].key <= targetTs) {
+        lo++;
       }
-      sampled.add(_signBuffer[bufIdx].value);
+      final a = _signBuffer[lo];
+      final b = _signBuffer[math.min(lo + 1, _signBuffer.length - 1)];
+      final span = b.key - a.key;
+      final double t = span <= 0
+          ? 0.0
+          : ((targetTs - a.key) / span).clamp(0.0, 1.0).toDouble();
+      final out = List<double>.filled(kSignFeaturesPerFrame, 0.0);
+      for (int h = 0; h < 2; h++) {
+        final bool emptyA = slotEmpty(a.value, h);
+        final bool emptyB = slotEmpty(b.value, h);
+        if (emptyA || emptyB) {
+          final src = t < 0.5 ? a.value : b.value;
+          for (int k = h * 63; k < h * 63 + 63; k++) {
+            out[k] = src[k];
+          }
+        } else {
+          for (int k = h * 63; k < h * 63 + 63; k++) {
+            out[k] = a.value[k] + (b.value[k] - a.value[k]) * t;
+          }
+        }
+      }
+      sampled.add(out);
     }
 
     final sequence = <List<double>>[];
