@@ -208,6 +208,8 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _secondHandActive = false;
   int _ghostRejectedCount = 0;
   int _lastSignMs = 0;
+  int _lastEmoPredictMs = 0; // 🧪 emotion model only (TFLite invoke)
+  int _lastEmoTotalMs = 0; // 🧪 emotion: face crop + features + model
 
   // 🆕 Debug strip expand/collapse
   bool _debugExpanded = false;
@@ -876,6 +878,7 @@ class _CameraScreenState extends State<CameraScreen> {
     List<Landmark> faceLandmarks,
   ) async {
     String? localError;
+    final emoTotalSw = Stopwatch()..start();
     try {
       // 🆕 ASPECT FIX (same as Signify app): the sensor frame is W x H
       // (landscape), so after rotating upright the image is H wide x W tall and
@@ -970,7 +973,9 @@ class _CameraScreenState extends State<CameraScreen> {
       final engineered = engineeredFeatures(lmVec);
 
       // 🆕 v12.3: 3-input predict
+      final emoPredSw = Stopwatch()..start();
       final result = _emotionService.predict(crop, lmVec, engineered);
+      final emoPredMs = emoPredSw.elapsedMilliseconds;
       if (result == null) {
         localError = 'predict → null';
       } else {
@@ -1016,6 +1021,8 @@ class _CameraScreenState extends State<CameraScreen> {
 
         if (!mounted) return;
         setState(() {
+          _lastEmoPredictMs = emoPredMs;
+          _lastEmoTotalMs = emoTotalSw.elapsedMilliseconds;
           _lastEmotionProbs = weighted;
           _lastCropMean = rawMean;
           _lastLmMean = lmMean;
@@ -1538,6 +1545,10 @@ class _CameraScreenState extends State<CameraScreen> {
           Text(
             'Sign infer: $_lastSignMs ms',
             style: const TextStyle(color: Colors.cyanAccent, fontSize: 12),
+          ),
+          Text(
+            'Emo infer: $_lastEmoPredictMs ms (total $_lastEmoTotalMs)',
+            style: const TextStyle(color: Colors.pinkAccent, fontSize: 12),
           ),
           Text(
             '👻 2nd rejected: $_ghostRejectedCount',

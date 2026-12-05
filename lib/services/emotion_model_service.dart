@@ -2,6 +2,20 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
+// Which emotion model file to load. To compare versions, copy the file into assets/models/
+// (make sure pubspec.yaml includes it) and change only this name:
+//   'assets/models/emotion_model.tflite'               current v12.4
+//   'assets/models/emotion_model_v12_4_fp16.tflite'    fp16 weights (half the size)
+//   'assets/models/emotion_model_v12_4_dynint8.tflite' int8 weights (a quarter of the size)
+const String kEmotionAsset = 'assets/models/emotion_model.tflite';
+
+// GPU delegate: the emotion model fails on it and falls back to CPU anyway (and a partly
+// accepted graph can give wrong results, like the sign model did). false = CPU only.
+const bool kEmotionUseGpu = false;
+
+// CPU threads. 0 = untouched default (what the app used so far). The sign model uses 4.
+const int kEmotionCpuThreads = 4;
+
 class EmotionModelService {
   Interpreter? _interpreter;
   bool _loaded = false;
@@ -24,42 +38,51 @@ class EmotionModelService {
 
   Future<void> load() async {
     if (_loaded) return;
-    final modelData = await rootBundle.load(
-      'assets/models/emotion_model.tflite',
-    );
+    final modelData = await rootBundle.load(kEmotionAsset);
+    debugPrint('📦 EMO-MODEL: loading $kEmotionAsset');
 
-    try {
-      final options = InterpreterOptions();
-      options.addDelegate(GpuDelegateV2());
-      debugPrint('⏳ EMO-MODEL: Attempting GPU Delegate...');
+    bool gpuOk = false;
+    if (kEmotionUseGpu) {
+      try {
+        final options = InterpreterOptions();
+        options.addDelegate(GpuDelegateV2());
+        debugPrint('⏳ EMO-MODEL: Attempting GPU Delegate...');
 
-      _interpreter = Interpreter.fromBuffer(
-        modelData.buffer.asUint8List(),
-        options: options,
-      );
-      _isGpu = true;
-      debugPrint('✅ EMO-MODEL: GPU Delegate enabled');
-    } catch (e) {
-      debugPrint('⚠️ EMO-MODEL: GPU failed. Falling back to CPU...');
+        _interpreter = Interpreter.fromBuffer(
+          modelData.buffer.asUint8List(),
+          options: options,
+        );
+        _isGpu = true;
+        gpuOk = true;
+        debugPrint('✅ EMO-MODEL: GPU Delegate enabled');
+      } catch (e) {
+        debugPrint('⚠️ EMO-MODEL: GPU failed. Falling back to CPU...');
+      }
+    }
 
+    if (!gpuOk) {
       final cpuOptions = InterpreterOptions();
+      if (kEmotionCpuThreads > 0) cpuOptions.threads = kEmotionCpuThreads;
       _interpreter = Interpreter.fromBuffer(
         modelData.buffer.asUint8List(),
         options: cpuOptions,
       );
       _isGpu = false;
-      debugPrint('✅ EMO-MODEL: Loaded on CPU');
+      debugPrint(
+        '✅ EMO-MODEL: Loaded on CPU '
+        '(${kEmotionCpuThreads > 0 ? "$kEmotionCpuThreads threads" : "default threads"})',
+      );
     }
 
     _interpreter!.allocateTensors();
 
-    // 🆕 Sanity check — confirm the loaded model is 3-input v12.3
+    // Sanity check — the emotion model must have 3 inputs (image, landmarks, engineered)
     final inCount = _interpreter!.getInputTensors().length;
     debugPrint('📊 EMO-MODEL: $inCount inputs detected');
     if (inCount != 3) {
       throw StateError(
-        'Emotion model has $inCount inputs — expected 3 (v12.3). '
-        'Did you forget to copy emotion_model_v12_3.tflite?',
+        'Emotion model has $inCount inputs — expected 3 (image, landmarks, engineered). '
+        'Wrong file in $kEmotionAsset?',
       );
     }
 
