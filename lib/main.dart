@@ -230,6 +230,13 @@ class _CameraScreenState extends State<CameraScreen> {
   double _backZoom = kBackCamZoom;
   bool _mirrorBack = kMirrorBackCameraHands;
   String _zoomInfo = '—';
+
+  // 🧪 Tap-to-focus (tap = focus + exposure at that point, long-press = lock / unlock)
+  final GlobalKey _stackKey = GlobalKey();
+  Offset? _focusRing; // where the ring is drawn (Stack coordinates)
+  int _focusRingStamp = 0;
+  bool _focusLocked = false;
+  String _focusStatus = 'auto';
   double _spanNow =
       0.0; // wrist→middle-MCP distance of hand 0 (portrait coords)
 
@@ -351,6 +358,9 @@ class _CameraScreenState extends State<CameraScreen> {
 
     // 🧪 Back camera: zoom in to match the webcam training framing.
     await _applyBackZoom();
+    _focusLocked = false;
+    _focusStatus = 'auto';
+    _focusRing = null;
 
     final pv = _controller!.value.previewSize;
     final previewStr = pv == null
@@ -484,6 +494,85 @@ class _CameraScreenState extends State<CameraScreen> {
       _resetSignStream();
     });
     debugPrint('🪞 MIRROR BACK = $_mirrorBack');
+  }
+
+  // ── Tap-to-focus ──────────────────────────────────────────────────────────────
+  // norm = (0..1, 0..1) inside the camera preview as displayed (portrait).
+  void _showFocusRing(Offset globalPos) {
+    final box = _stackKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    setState(() {
+      _focusRing = box.globalToLocal(globalPos);
+      _focusRingStamp = stamp;
+    });
+    Future.delayed(const Duration(milliseconds: 1500), () {
+      if (mounted && _focusRingStamp == stamp)
+        setState(() => _focusRing = null);
+    });
+  }
+
+  Future<void> _resetFocus() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    try {
+      await c.setFocusMode(FocusMode.auto);
+      await c.setExposureMode(ExposureMode.auto);
+      await c.setFocusPoint(null);
+      await c.setExposurePoint(null);
+      if (mounted)
+        setState(() {
+          _focusLocked = false;
+          _focusStatus = 'auto';
+        });
+    } catch (e) {
+      debugPrint('⚠️ FOCUS reset failed: $e');
+    }
+  }
+
+  Future<void> _tapFocus(
+    Offset norm,
+    Offset globalPos, {
+    required bool lock,
+  }) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized || _isSwitching) return;
+    // long-press on a locked camera = unlock
+    if (lock && _focusLocked) {
+      _showFocusRing(globalPos);
+      await _resetFocus();
+      return;
+    }
+    _showFocusRing(globalPos);
+    try {
+      await c.setFocusMode(FocusMode.auto);
+      await c.setExposureMode(ExposureMode.auto);
+      await c.setFocusPoint(norm);
+      await c.setExposurePoint(norm);
+      if (lock) {
+        await Future.delayed(
+          const Duration(milliseconds: 900),
+        ); // let the autofocus finish first
+        await c.setFocusMode(FocusMode.locked);
+        await c.setExposureMode(ExposureMode.locked);
+      }
+      debugPrint(
+        '🎯 FOCUS ${lock ? "LOCKED" : "tap"} at '
+        '(${norm.dx.toStringAsFixed(2)}, ${norm.dy.toStringAsFixed(2)})',
+      );
+      if (mounted)
+        setState(() {
+          _focusLocked = lock;
+          _focusStatus = lock ? 'locked' : 'tap';
+        });
+    } catch (e) {
+      debugPrint('⚠️ FOCUS not supported on this camera: $e');
+      if (mounted)
+        setState(() {
+          _focusLocked = false;
+          _focusStatus = 'not supported';
+        });
+    }
   }
 
   Future<void> _cycleResolution() async {
@@ -1091,6 +1180,7 @@ class _CameraScreenState extends State<CameraScreen> {
         ],
       ),
       body: Stack(
+        key: _stackKey,
         children: [
           Positioned.fill(
             child: ClipRect(
@@ -1100,24 +1190,71 @@ class _CameraScreenState extends State<CameraScreen> {
                 child: SizedBox(
                   width: ctrl.value.previewSize!.height,
                   height: ctrl.value.previewSize!.width,
-                  child: CameraPreview(ctrl),
+                  // 🎯 tap = focus + exposure on that point; long-press = lock / unlock
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: (d) => _tapFocus(
+                      Offset(
+                        (d.localPosition.dx / ctrl.value.previewSize!.height)
+                            .clamp(0.0, 1.0),
+                        (d.localPosition.dy / ctrl.value.previewSize!.width)
+                            .clamp(0.0, 1.0),
+                      ),
+                      d.globalPosition,
+                      lock: false,
+                    ),
+                    onLongPressStart: (d) => _tapFocus(
+                      Offset(
+                        (d.localPosition.dx / ctrl.value.previewSize!.height)
+                            .clamp(0.0, 1.0),
+                        (d.localPosition.dy / ctrl.value.previewSize!.width)
+                            .clamp(0.0, 1.0),
+                      ),
+                      d.globalPosition,
+                      lock: true,
+                    ),
+                    child: CameraPreview(ctrl),
+                  ),
                 ),
               ),
             ),
           ),
           if (_showOverlay && _lastResult != null)
             Positioned.fill(
-              child: _maybeBoundary(
-                CustomPaint(
-                  painter: LandmarkPainter(
-                    faceLandmarks: _lastResult!.faceLandmarks,
-                    handLandmarks: _lastResult!.handLandmarks,
-                    previewSize: ctrl.value.previewSize!,
-                    mirror: _isFrontCamera,
-                    isFrontCamera: _isFrontCamera,
-                    sensorOrientation: _currentCamera.sensorOrientation,
-                    showFullHand: _signUsesGpu,
-                    faceIsGreen: _emotionUsesGpu,
+              child: IgnorePointer(
+                // let taps reach the preview underneath
+                child: _maybeBoundary(
+                  CustomPaint(
+                    painter: LandmarkPainter(
+                      faceLandmarks: _lastResult!.faceLandmarks,
+                      handLandmarks: _lastResult!.handLandmarks,
+                      previewSize: ctrl.value.previewSize!,
+                      mirror: _isFrontCamera,
+                      isFrontCamera: _isFrontCamera,
+                      sensorOrientation: _currentCamera.sensorOrientation,
+                      showFullHand: _signUsesGpu,
+                      faceIsGreen: _emotionUsesGpu,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_focusRing != null)
+            Positioned(
+              left: _focusRing!.dx - 30,
+              top: _focusRing!.dy - 30,
+              child: IgnorePointer(
+                child: Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: _focusLocked
+                          ? Colors.orangeAccent
+                          : Colors.yellowAccent,
+                      width: 2.5,
+                    ),
                   ),
                 ),
               ),
@@ -1549,6 +1686,15 @@ class _CameraScreenState extends State<CameraScreen> {
           Text(
             'Emo infer: $_lastEmoPredictMs ms (total $_lastEmoTotalMs)',
             style: const TextStyle(color: Colors.pinkAccent, fontSize: 12),
+          ),
+          Text(
+            '🎯 Focus: $_focusStatus  (tap = focus, hold = lock)',
+            style: TextStyle(
+              color: _focusStatus == 'not supported'
+                  ? Colors.redAccent
+                  : Colors.white70,
+              fontSize: 10,
+            ),
           ),
           Text(
             '👻 2nd rejected: $_ghostRejectedCount',
