@@ -49,6 +49,10 @@ const double kEmotionMinConfidence = 0.40;
 const int kEmotionSmoothingLen = 8;
 const int kDefaultResolutionIndex = 0;
 
+// 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points (wrist + fingertips),
+// FPS >= kFullHandMinFps -> all 21 points. (_fps is refreshed once per second.)
+const double kFullHandMinFps = 15.0;
+
 // 🆕 FPS optimizations
 const int kUIThrottleMs = 80; // max ~12.5 UI updates/sec
 const int kSignSkipEmotionBufferThreshold =
@@ -190,6 +194,8 @@ class _CameraScreenState extends State<CameraScreen> {
   FrameResult? _lastResult;
   int _frameCount = 0;
   double _fps = 0;
+  bool get _showFullHandPts =>
+      _fps >= kFullHandMinFps; // <15 FPS: 6 pts, else 21
   int _lastFpsTime = DateTime.now().millisecondsSinceEpoch;
   int _framesSinceFps = 0;
   List<Landmark> _lastHandLandmarks = [];
@@ -1222,7 +1228,7 @@ class _CameraScreenState extends State<CameraScreen> {
                       mirror: _isFrontCamera,
                       isFrontCamera: _isFrontCamera,
                       sensorOrientation: _currentCamera.sensorOrientation,
-                      showFullHand: _signUsesGpu,
+                      showFullHand: _showFullHandPts,
                       faceIsGreen: _emotionUsesGpu,
                     ),
                   ),
@@ -1404,7 +1410,7 @@ class _CameraScreenState extends State<CameraScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Hands: ${_signUsesGpu ? "21 pts (full)" : "6 pts (min)"}',
+                  'Hands: ${_showFullHandPts ? "21 pts (full)" : "6 pts (min)"} (≥${kFullHandMinFps.toStringAsFixed(0)} FPS = 21)',
                   style: const TextStyle(color: Colors.white54, fontSize: 8),
                 ),
                 const Divider(color: Colors.white24, height: 8),
