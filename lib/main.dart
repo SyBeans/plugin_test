@@ -237,6 +237,7 @@ class _CameraScreenState extends State<CameraScreen> {
   int _focusRingStamp = 0;
   bool _focusLocked = false;
   String _focusStatus = 'auto';
+  int _focusSeq = 0; // newer tap / unlock cancels an older pending lock
   double _spanNow =
       0.0; // wrist→middle-MCP distance of hand 0 (portrait coords)
 
@@ -507,7 +508,7 @@ class _CameraScreenState extends State<CameraScreen> {
       _focusRingStamp = stamp;
     });
     Future.delayed(const Duration(milliseconds: 1500), () {
-      if (mounted && _focusRingStamp == stamp)
+      if (mounted && _focusRingStamp == stamp && !_focusLocked)
         setState(() => _focusRing = null);
     });
   }
@@ -515,6 +516,7 @@ class _CameraScreenState extends State<CameraScreen> {
   Future<void> _resetFocus() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
+    _focusSeq++; // cancel any lock that is still waiting
     try {
       await c.setFocusMode(FocusMode.auto);
       await c.setExposureMode(ExposureMode.auto);
@@ -524,50 +526,48 @@ class _CameraScreenState extends State<CameraScreen> {
         setState(() {
           _focusLocked = false;
           _focusStatus = 'auto';
+          _focusRing = null;
         });
     } catch (e) {
       debugPrint('⚠️ FOCUS reset failed: $e');
     }
   }
 
-  Future<void> _tapFocus(
-    Offset norm,
-    Offset globalPos, {
-    required bool lock,
-  }) async {
+  // 🎯 ONE TAP = focus on that person AND lock it (no holding needed).
+  // Tap another person = re-focus + lock on them. Hold = unlock (back to auto).
+  Future<void> _tapFocus(Offset norm, Offset globalPos) async {
     final c = _controller;
     if (c == null || !c.value.isInitialized || _isSwitching) return;
-    // long-press on a locked camera = unlock
-    if (lock && _focusLocked) {
-      _showFocusRing(globalPos);
-      await _resetFocus();
-      return;
-    }
+    final seq = ++_focusSeq;
     _showFocusRing(globalPos);
     try {
       await c.setFocusMode(FocusMode.auto);
       await c.setExposureMode(ExposureMode.auto);
       await c.setFocusPoint(norm);
       await c.setExposurePoint(norm);
-      if (lock) {
-        await Future.delayed(
-          const Duration(milliseconds: 900),
-        ); // let the autofocus finish first
-        await c.setFocusMode(FocusMode.locked);
-        await c.setExposureMode(ExposureMode.locked);
-      }
-      debugPrint(
-        '🎯 FOCUS ${lock ? "LOCKED" : "tap"} at '
-        '(${norm.dx.toStringAsFixed(2)}, ${norm.dy.toStringAsFixed(2)})',
-      );
       if (mounted)
         setState(() {
-          _focusLocked = lock;
-          _focusStatus = lock ? 'locked' : 'tap';
+          _focusLocked = false;
+          _focusStatus = 'focusing…';
+        });
+      // let the autofocus finish on that person, then freeze it
+      await Future.delayed(const Duration(milliseconds: 900));
+      if (!mounted || seq != _focusSeq)
+        return; // a newer tap / unlock took over
+      await c.setFocusMode(FocusMode.locked);
+      await c.setExposureMode(ExposureMode.locked);
+      debugPrint(
+        '🎯 FOCUS LOCKED at '
+        '(${norm.dx.toStringAsFixed(2)}, ${norm.dy.toStringAsFixed(2)})',
+      );
+      if (mounted && seq == _focusSeq)
+        setState(() {
+          _focusLocked = true;
+          _focusStatus = 'locked';
         });
     } catch (e) {
       debugPrint('⚠️ FOCUS not supported on this camera: $e');
-      if (mounted)
+      if (mounted && seq == _focusSeq)
         setState(() {
           _focusLocked = false;
           _focusStatus = 'not supported';
@@ -1190,10 +1190,10 @@ class _CameraScreenState extends State<CameraScreen> {
                 child: SizedBox(
                   width: ctrl.value.previewSize!.height,
                   height: ctrl.value.previewSize!.width,
-                  // 🎯 tap = focus + exposure on that point; long-press = lock / unlock
+                  // 🎯 tap = focus + lock on that person; long-press = unlock
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTapDown: (d) => _tapFocus(
+                    onTapUp: (d) => _tapFocus(
                       Offset(
                         (d.localPosition.dx / ctrl.value.previewSize!.height)
                             .clamp(0.0, 1.0),
@@ -1201,18 +1201,8 @@ class _CameraScreenState extends State<CameraScreen> {
                             .clamp(0.0, 1.0),
                       ),
                       d.globalPosition,
-                      lock: false,
                     ),
-                    onLongPressStart: (d) => _tapFocus(
-                      Offset(
-                        (d.localPosition.dx / ctrl.value.previewSize!.height)
-                            .clamp(0.0, 1.0),
-                        (d.localPosition.dy / ctrl.value.previewSize!.width)
-                            .clamp(0.0, 1.0),
-                      ),
-                      d.globalPosition,
-                      lock: true,
-                    ),
+                    onLongPressStart: (d) => _resetFocus(),
                     child: CameraPreview(ctrl),
                   ),
                 ),
@@ -1688,7 +1678,7 @@ class _CameraScreenState extends State<CameraScreen> {
             style: const TextStyle(color: Colors.pinkAccent, fontSize: 12),
           ),
           Text(
-            '🎯 Focus: $_focusStatus  (tap = focus, hold = lock)',
+            '🎯 Focus: $_focusStatus  (tap = focus + lock, hold = unlock)',
             style: TextStyle(
               color: _focusStatus == 'not supported'
                   ? Colors.redAccent
