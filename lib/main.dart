@@ -277,6 +277,8 @@ class _CameraScreenState extends State<CameraScreen> {
   double _lastCropMean = 0.0;
   double _lastLmMean = 0.0;
   bool _emotionInFlight = false;
+  bool _emotionOn =
+      true; // 🧪 button: OFF = no face detector + no emotion model
   final List<String> _emotionVoteBuffer = [];
 
   int _cropRotation = 0;
@@ -539,6 +541,30 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
+  // 🧪 Emotion ON/OFF — compare FPS / sign accuracy with and without the
+  // emotion model (same switch the Signify app will get).
+  void _toggleEmotion() {
+    setState(() {
+      _emotionOn = !_emotionOn;
+      _lastFaceLandmarks.clear();
+      _emotionVoteBuffer.clear();
+      _emotionFrameCounter = 0;
+      _lastEmotion = '—';
+      _lastEmotionConf = 0.0;
+      _lastEmotionProbs = [0, 0, 0, 0];
+      _lastEmoPredictMs = 0;
+      _lastEmoTotalMs = 0;
+      _emotionError = null;
+      // restart the FPS average so ON and OFF are not mixed together
+      _fps = 0;
+      _framesSinceFps = 0;
+      _lastFpsTime = DateTime.now().millisecondsSinceEpoch;
+    });
+    // hand frames now arrive at a different rate -> start the sign buffer clean
+    _resetSignStream();
+    debugPrint('😊 EMOTION ${_emotionOn ? "ON" : "OFF"}');
+  }
+
   // 🎯 ONE TAP = focus on that person AND lock it (no holding needed).
   // Tap another person = re-focus + lock on them. Hold = unlock (back to auto).
   Future<void> _tapFocus(Offset norm, Offset globalPos) async {
@@ -630,8 +656,10 @@ class _CameraScreenState extends State<CameraScreen> {
     _processFrameCounter++;
 
     try {
-      final bool isHandFrame = (_processFrameCounter % 2 == 0);
-      final bool isFaceFrame = (_processFrameCounter % 2 == 1);
+      // Emotion ON : hand / face frames alternate (like the app).
+      // Emotion OFF: every frame is a hand frame, face detector + emotion model idle.
+      final bool isHandFrame = !_emotionOn || (_processFrameCounter % 2 == 0);
+      final bool isFaceFrame = _emotionOn && (_processFrameCounter % 2 == 1);
 
       if (isHandFrame) {
         try {
@@ -694,6 +722,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
       // 🆕 Optimization #2: Skip emotion while actively signing
       if (_modelsReady &&
+          _emotionOn &&
           isFaceFrame &&
           _lastFaceLandmarks.length >= 400 &&
           !_emotionInFlight &&
@@ -1114,7 +1143,7 @@ class _CameraScreenState extends State<CameraScreen> {
           if (smoothedIdx >= 0) smoothedConf = weighted[smoothedIdx];
         }
 
-        if (!mounted) return;
+        if (!mounted || !_emotionOn) return; // switched OFF while this ran
         setState(() {
           _lastEmoPredictMs = emoPredMs;
           _lastEmoTotalMs = emoTotalSw.elapsedMilliseconds;
@@ -1475,7 +1504,9 @@ class _CameraScreenState extends State<CameraScreen> {
                 _tinyProb('Neu', _lastEmotionProbs[3]),
                 const SizedBox(height: 3),
                 Text(
-                  _emotionError == null
+                  !_emotionOn
+                      ? '→ OFF (model not running)'
+                      : _emotionError == null
                       ? '→ $_lastEmotion (${(_lastEmotionConf * 100).toStringAsFixed(0)}%)'
                       : '⚠ $_emotionError',
                   style: TextStyle(
@@ -1735,6 +1766,13 @@ class _CameraScreenState extends State<CameraScreen> {
                 ],
               ),
             ),
+          ),
+          const SizedBox(height: 8),
+          // 😊 EMOTION ON / OFF (works on front and back camera)
+          _testChip(
+            _emotionOn ? '😊 EMOTION: ON' : '🚫 EMOTION: OFF',
+            _emotionOn,
+            _toggleEmotion,
           ),
           // 🧪 BACK-CAMERA TEST CONTROLS (zoom + mirror)
           if (!_isFrontCamera) ...[
