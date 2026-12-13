@@ -51,7 +51,7 @@ const int kDefaultResolutionIndex = 0;
 
 // 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points (wrist + fingertips),
 // FPS >= kFullHandMinFps -> all 21 points. (_fps is refreshed once per second.)
-const double kFullHandMinFps = 15.0;
+const double kFullHandMinFps = 20.0;
 
 // 🆕 FPS optimizations
 const int kUIThrottleMs = 80; // max ~12.5 UI updates/sec
