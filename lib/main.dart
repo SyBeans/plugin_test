@@ -87,6 +87,12 @@ const List<double> kBackCamZoomSteps = [1.0, 1.5, 1.8, 2.2, 2.6, 3.0];
 // can be compared in the console. Set false when done testing.
 const bool kLogHandSpan = true;
 
+/// 🆕 Display label: underscores → spaces for the 36 new custom signs.
+/// The model outputs the raw label (e.g. "ALRIGHT_NO_PROBLEM"), but the UI
+/// should show "ALRIGHT NO PROBLEM". This does NOT change the label used
+/// for matching, voting, or REST detection — only what's drawn.
+String _displayLabel(String raw) => raw.replaceAll('_', ' ');
+
 class Landmark {
   final double x, y, z;
   Landmark(double? x, double? y, double? z)
@@ -195,7 +201,7 @@ class _CameraScreenState extends State<CameraScreen> {
   int _frameCount = 0;
   double _fps = 0;
   bool get _showFullHandPts =>
-      _fps >= kFullHandMinFps; // <15 FPS: 6 pts, else 21
+      _fps >= kFullHandMinFps; // <20 FPS: 6 pts, else 21
   int _lastFpsTime = DateTime.now().millisecondsSinceEpoch;
   int _framesSinceFps = 0;
   List<Landmark> _lastHandLandmarks = [];
@@ -967,7 +973,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
     if (_sentenceBuffer.isEmpty || _sentenceBuffer.last != winner.key) {
       debugPrint(
-        'SIGN: committed ${winner.key} (${winner.value}/$kSignVoteWindow)',
+        'SIGN: committed ${_displayLabel(winner.key)} (${winner.value}/$kSignVoteWindow)',
       );
       setState(() {
         _sentenceBuffer.add(winner.key);
@@ -1187,7 +1193,7 @@ class _CameraScreenState extends State<CameraScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text(
-          'Plugin Test — v5 (106 classes) + v12.3 emo',
+          'Plugin Test — v6sb (142 classes) + v12.4 emo',
           style: TextStyle(fontSize: 16),
         ),
         actions: [
@@ -1489,7 +1495,7 @@ class _CameraScreenState extends State<CameraScreen> {
                 const Divider(color: Colors.white24, height: 1),
                 const SizedBox(height: 4),
                 const Text(
-                  'EMOTION (v12.3 · 3-input)',
+                  'EMOTION (v12.4 · 3-input)',
                   style: TextStyle(
                     color: Colors.pinkAccent,
                     fontSize: 9,
@@ -1557,7 +1563,7 @@ class _CameraScreenState extends State<CameraScreen> {
                   ).map((e) => _tinyTopLabel(e.$1, e.$2)),
                 const SizedBox(height: 2),
                 Text(
-                  '→ $_lastSign (${(_lastSignConf * 100).toStringAsFixed(0)}%)',
+                  '→ ${_displayLabel(_lastSign)} (${(_lastSignConf * 100).toStringAsFixed(0)}%)',
                   style: const TextStyle(color: Colors.white70, fontSize: 9),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -1629,13 +1635,14 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   Widget _tinyTopLabel(String label, double p) {
+    final display = _displayLabel(label);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
       child: Row(
         children: [
           Expanded(
             child: Text(
-              label.length > 8 ? label.substring(0, 8) : label,
+              display.length > 8 ? display.substring(0, 8) : display,
               style: const TextStyle(color: Colors.white, fontSize: 9),
               overflow: TextOverflow.ellipsis,
             ),
@@ -1838,7 +1845,7 @@ class _CameraScreenState extends State<CameraScreen> {
               ),
               Expanded(
                 child: Text(
-                  _lastSign.toUpperCase(),
+                  _displayLabel(_lastSign.toUpperCase()),
                   style: TextStyle(
                     color: isRest ? Colors.redAccent : Colors.white,
                     fontWeight: FontWeight.bold,
@@ -1859,7 +1866,7 @@ class _CameraScreenState extends State<CameraScreen> {
             const Divider(color: Colors.white24, height: 1),
             const SizedBox(height: 6),
             Text(
-              _sentenceBuffer.join(' '),
+              _sentenceBuffer.map(_displayLabel).join(' '),
               style: const TextStyle(color: Colors.white70, fontSize: 14),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
