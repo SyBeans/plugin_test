@@ -1524,63 +1524,95 @@ class _CameraScreenState extends State<CameraScreen> {
         color: Colors.black54,
         child: Center(
           child: Container(
-            margin: const EdgeInsets.symmetric(horizontal: 36),
-            padding: const EdgeInsets.all(20),
+            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+            padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: Colors.black.withOpacity(0.94),
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: Colors.cyanAccent, width: 2),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text(
-                  'CONFIRM CLIP',
-                  style: TextStyle(
-                    color: Colors.cyanAccent,
-                    fontSize: 13,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 1.5,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  _displayLabel(_pendingLabel ?? '—'),
-                  style: const TextStyle(
-                    color: Colors.yellowAccent,
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'model: ${_displayLabel(_lastSign)} '
-                  '(${(_lastSignConf * 100).toStringAsFixed(0)}%)',
-                  style: TextStyle(
-                    color: matched ? Colors.greenAccent : Colors.orangeAccent,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '${_pendingSequence!.length} frames · '
-                  '${_pendingSequence![0].length} feats',
-                  style: const TextStyle(color: Colors.white54, fontSize: 9),
-                ),
-                const SizedBox(height: 18),
-                Row(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: SingleChildScrollView(
+                child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _confirmBtn('✓ ACCEPT', Colors.green, _acceptPending),
-                    const SizedBox(width: 8),
-                    _confirmBtn('↻ REDO', Colors.orange, _redoPending),
-                    const SizedBox(width: 8),
-                    _confirmBtn('✕ SKIP', Colors.grey, _skipPending),
+                    const Text(
+                      'CONFIRM CLIP',
+                      style: TextStyle(
+                        color: Colors.cyanAccent,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        _displayLabel(_pendingLabel ?? '—'),
+                        style: const TextStyle(
+                          color: Colors.yellowAccent,
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'model: ${_displayLabel(_lastSign)} '
+                      '(${(_lastSignConf * 100).toStringAsFixed(0)}%)',
+                      style: TextStyle(
+                        color: matched
+                            ? Colors.greenAccent
+                            : Colors.orangeAccent,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_pendingSequence!.length} frames · '
+                      '${_pendingSequence![0].length} feats',
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 9,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _confirmBtn(
+                            '✓ ACCEPT',
+                            Colors.green,
+                            _acceptPending,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _confirmBtn(
+                            '↻ REDO',
+                            Colors.orange,
+                            _redoPending,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _confirmBtn(
+                            '✕ SKIP',
+                            Colors.grey,
+                            _skipPending,
+                          ),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -1592,17 +1624,20 @@ class _CameraScreenState extends State<CameraScreen> {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
         decoration: BoxDecoration(
           color: color,
           borderRadius: BorderRadius.circular(10),
         ),
-        child: Text(
-          text,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 13,
-            fontWeight: FontWeight.bold,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
           ),
         ),
       ),
