@@ -533,6 +533,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     setState(() {
       _pendingSequence = null;
       _pendingLabel = null;
+      _previewModelLabel = '—';
+      _previewModelConf = 0.0;
     });
     _signBuffer.clear();
     _lastSignPositions = null;
@@ -543,6 +545,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     setState(() {
       _pendingSequence = null;
       _pendingLabel = null;
+      _previewModelLabel = '—';
+      _previewModelConf = 0.0;
     });
     _signBuffer.clear();
     _lastSignPositions = null;
@@ -553,6 +557,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     setState(() {
       _pendingSequence = null;
       _pendingLabel = null;
+      _previewModelLabel = '—';
+      _previewModelConf = 0.0;
     });
     _signBuffer.clear();
     _lastSignPositions = null;
@@ -797,149 +803,277 @@ class _CaptureScreenState extends State<CaptureScreen> {
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
         children: [
-          // ── Camera preview ──
-          Expanded(
-            flex: 5,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ClipRect(
-                  child: FittedBox(
-                    fit: BoxFit.cover,
-                    child: SizedBox(
-                      width: ctrl.value.previewSize!.height,
-                      height: ctrl.value.previewSize!.width,
-                      child: CameraPreview(ctrl),
-                    ),
-                  ),
-                ),
-                if (_handLandmarks.isNotEmpty)
-                  IgnorePointer(
-                    child: CustomPaint(
-                      painter: _HandPainter(
-                        handLandmarks: _handLandmarks,
-                        previewSize: ctrl.value.previewSize!,
-                        isFrontCamera: _isFrontCamera,
+          Column(
+            children: [
+              // ── Camera preview ──
+              Expanded(
+                flex: 5,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ClipRect(
+                      child: FittedBox(
+                        fit: BoxFit.cover,
+                        child: SizedBox(
+                          width: ctrl.value.previewSize!.height,
+                          height: ctrl.value.previewSize!.width,
+                          child: CameraPreview(ctrl),
+                        ),
                       ),
                     ),
-                  ),
-                if (_handTooSmall && _lastHandSpan > 0)
-                  Positioned(
-                    bottom: 10,
-                    left: 0,
-                    right: 0,
-                    child: Center(
+                    if (_handLandmarks.isNotEmpty)
+                      IgnorePointer(
+                        child: CustomPaint(
+                          painter: _HandPainter(
+                            handLandmarks: _handLandmarks,
+                            previewSize: ctrl.value.previewSize!,
+                            isFrontCamera: _isFrontCamera,
+                          ),
+                        ),
+                      ),
+                    if (_handTooSmall && _lastHandSpan > 0)
+                      Positioned(
+                        bottom: 10,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.withOpacity(0.9),
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: const Text(
+                              '✋ Move closer',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    // FPS + status
+                    Positioned(
+                      top: 8,
+                      left: 8,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 6,
+                          horizontal: 8,
+                          vertical: 4,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.orange.withOpacity(0.9),
-                          borderRadius: BorderRadius.circular(16),
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(10),
                         ),
-                        child: const Text(
-                          '✋ Move closer',
-                          style: TextStyle(
+                        child: Text(
+                          '${_fps.toStringAsFixed(0)} fps · '
+                          '${_handLandmarks.length ~/ 21} hand(s)',
+                          style: const TextStyle(
                             color: Colors.white,
+                            fontSize: 11,
                             fontWeight: FontWeight.bold,
-                            fontSize: 12,
                           ),
                         ),
                       ),
                     ),
-                  ),
-                // FPS + status
-                Positioned(
-                  top: 8,
-                  left: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      '${_fps.toStringAsFixed(0)} fps · '
-                      '${_handLandmarks.length ~/ 21} hand(s)',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
+                    // Countdown
+                    if (_countdownValue != null)
+                      Positioned.fill(
+                        child: Container(
+                          color: Colors.black54,
+                          child: Center(
+                            child: Text(
+                              '$_countdownValue',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 140,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
+                    // Recording banner
+                    if (_capturingWindow)
+                      Positioned(
+                        top: 40,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 18,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.red,
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Text(
+                              '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              // ── Record panel ──
+              Expanded(
+                flex: 5,
+                child: Container(
+                  color: const Color(0xFF1A1A1A),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: _buildRecordPanel(),
                   ),
                 ),
-                // Countdown
-                if (_countdownValue != null)
-                  Positioned.fill(
-                    child: Container(
-                      color: Colors.black54,
-                      child: Center(
-                        child: Text(
-                          '$_countdownValue',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 140,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                // Recording banner
-                if (_capturingWindow)
-                  Positioned(
-                    top: 40,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.red,
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        child: Text(
-                          '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+              ),
+            ],
           ),
-          // ── Record panel ──
-          Expanded(
-            flex: 5,
-            child: Container(
-              color: const Color(0xFF1A1A1A),
+          if (_hasPending) _buildConfirmOverlay(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConfirmOverlay() {
+    final matched = _previewModelLabel == (_pendingLabel ?? '');
+    return Positioned.fill(
+      child: Container(
+        color: Colors.black54,
+        child: Center(
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.94),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.cyanAccent, width: 2),
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.all(12),
-                child: _buildRecordPanel(),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'CONFIRM CLIP',
+                      style: TextStyle(
+                        color: Colors.cyanAccent,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        _displayLabel(_pendingLabel ?? '—'),
+                        style: const TextStyle(
+                          color: Colors.yellowAccent,
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'model: ${_displayLabel(_previewModelLabel)} '
+                      '(${(_previewModelConf * 100).toStringAsFixed(0)}%)',
+                      style: TextStyle(
+                        color: matched
+                            ? Colors.greenAccent
+                            : Colors.orangeAccent,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_pendingSequence!.length} frames · '
+                      '${_pendingSequence![0].length} feats',
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 9,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _confirmBtn(
+                            '✓ ACCEPT',
+                            Colors.green,
+                            _acceptPending,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _confirmBtn(
+                            '↻ REDO',
+                            Colors.orange,
+                            _redoPending,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _confirmBtn(
+                            '✕ SKIP',
+                            Colors.grey,
+                            _skipPending,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ],
+        ),
       ),
-      // Confirm modal
-      // ignore: use_build_context_synchronously
-      floatingActionButton: null,
     );
-    // Note: modal is rendered via Stack in body — see below
+  }
+
+  Widget _confirmBtn(String text, Color color, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildRecordPanel() {
