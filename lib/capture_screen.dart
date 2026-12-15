@@ -32,6 +32,7 @@ const double kMinHandSpanFront = 0.12;
 const double kMinHandSpanBack = 0.04;
 const int kRecordSeconds = 4;
 const int kCountdownSeconds = 3;
+const double kFullHandMinFps = 20.0;
 
 String _displayLabel(String raw) => raw.replaceAll('_', ' ');
 
@@ -117,6 +118,9 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double get _minHandSpan =>
       _isFrontCamera ? kMinHandSpanFront : kMinHandSpanBack;
 
+  // 🆕 FPS gate for hand dots: >= 20 fps → 21 pts + skeleton, < 20 → 6 dots
+  bool get _showFullHandPts => _fps >= kFullHandMinFps;
+
   @override
   void initState() {
     super.initState();
@@ -163,7 +167,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
 
     _controller = CameraController(
       _cameras[_cameraIndex],
-      ResolutionPreset.medium,
+      ResolutionPreset.low,
       enableAudio: false,
     );
 
@@ -830,6 +834,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
                             handLandmarks: _handLandmarks,
                             previewSize: ctrl.value.previewSize!,
                             isFrontCamera: _isFrontCamera,
+                            // 🆕 FPS ≥ 20 → 21 pts + skeleton, else 6 dots
+                            showFullHand: _showFullHandPts,
                           ),
                         ),
                       ),
@@ -1352,15 +1358,20 @@ class _CaptureScreenState extends State<CaptureScreen> {
   }
 }
 
+// ════════════════════════════════════════════════════════════════════
+// HAND PAINTER — 21 pts + skeleton when FPS ≥ 20, 6 dots when below
+// ════════════════════════════════════════════════════════════════════
 class _HandPainter extends CustomPainter {
   final List<LandmarkPoint> handLandmarks;
   final Size previewSize;
   final bool isFrontCamera;
+  final bool showFullHand;
 
   _HandPainter({
     required this.handLandmarks,
     required this.previewSize,
     required this.isFrontCamera,
+    required this.showFullHand,
   });
 
   static const _connections = [
@@ -1386,6 +1397,7 @@ class _HandPainter extends CustomPainter {
     [19, 20],
     [0, 17],
   ];
+  static const _minimalIndices = [0, 4, 8, 12, 16, 20];
 
   Offset _rotate(double x, double y) {
     if (isFrontCamera) return Offset(y, 1.0 - x);
@@ -1411,6 +1423,10 @@ class _HandPainter extends CustomPainter {
     final dotPaint = Paint()
       ..color = Colors.green
       ..style = PaintingStyle.fill;
+    final tipPaint = Paint()
+      ..color = Colors.green
+      ..style = PaintingStyle.fill;
+    final whitePaint = Paint()..color = Colors.white;
 
     const perHand = 21;
     for (int h = 0; h + perHand <= handLandmarks.length; h += perHand) {
@@ -1422,11 +1438,28 @@ class _HandPainter extends CustomPainter {
         if (isFrontCamera) nx = 1.0 - nx;
         pts.add(Offset(nx * scaledW + ox, ny * scaledH + oy));
       }
-      for (final c in _connections) {
-        canvas.drawLine(pts[c[0]], pts[c[1]], linePaint);
-      }
-      for (final p in pts) {
-        canvas.drawCircle(p, 3, dotPaint);
+
+      if (showFullHand) {
+        // ── FULL: 21 pts + skeleton ──
+        for (final c in _connections) {
+          canvas.drawLine(pts[c[0]], pts[c[1]], linePaint);
+        }
+        for (int i = 0; i < pts.length; i++) {
+          final isTip =
+              i == 0 || i == 4 || i == 8 || i == 12 || i == 16 || i == 20;
+          canvas.drawCircle(
+            pts[i],
+            isTip ? 4.0 : 2.0,
+            isTip ? tipPaint : dotPaint,
+          );
+          if (isTip) canvas.drawCircle(pts[i], 1.5, whitePaint);
+        }
+      } else {
+        // ── MINIMAL: wrist + 5 fingertips only ──
+        for (final idx in _minimalIndices) {
+          canvas.drawCircle(pts[idx], 4.0, tipPaint);
+          canvas.drawCircle(pts[idx], 1.5, whitePaint);
+        }
       }
     }
   }

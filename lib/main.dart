@@ -559,6 +559,14 @@ class _CameraScreenState extends State<CameraScreen> {
     try {
       await _controller?.stopImageStream();
     } catch (_) {}
+    // 🆕 release the camera before CaptureScreen tries to take it
+    try {
+      await _controller?.dispose();
+    } catch (_) {}
+    _controller = null;
+    _lastHandLandmarks = [];
+    _lastFaceLandmarks = [];
+    _lastResult = null;
     if (!mounted) return;
     await Navigator.push(
       context,
