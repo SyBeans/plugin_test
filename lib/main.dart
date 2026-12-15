@@ -10,6 +10,9 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:face_detection_tflite/face_detection_tflite.dart';
 import 'package:hand_landmarker/hand_landmarker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'services/sign_model_service.dart';
 import 'services/emotion_model_service.dart';
@@ -27,12 +30,8 @@ const double kFaceDotOpacity = 0.85;
 const bool kShowDebugFrame = false;
 const int kBackRotationMode = 1;
 
-// 🆕 Move-closer thresholds per camera (wrist→middle-MCP distance).
-// Front cam selfie framing matches training → 0.12 is fine.
-// Back cam at the 3.0x default zoom gives a hand span of about 0.14, so it
-// uses the same 0.12 as the front (was 0.18, which fired at 3.0x for no reason).
 const double kMinHandSpanFront = 0.12;
-const double kMinHandSpanBack = 0.12;
+const double kMinHandSpanBack = 0.04;
 
 const int kSignFeaturesPerFrame = 126;
 const double kSignMinConfidence = 0.45;
@@ -53,14 +52,11 @@ const double kEmotionMinConfidence = 0.40;
 const int kEmotionSmoothingLen = 8;
 const int kDefaultResolutionIndex = 0;
 
-// 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points, FPS >= -> 21 points.
 const double kFullHandMinFps = 20.0;
 
-// 🆕 FPS optimizations
 const int kUIThrottleMs = 80;
 const int kSignSkipEmotionBufferThreshold = 4;
 
-// 🧪 TEST SWITCHES
 const bool kInlineFaceCrop = true;
 const bool kRepaintBoundary = true;
 const bool kGhostFilter = true;
@@ -70,25 +66,16 @@ const double kGhostMinRatio = 0.5;
 const double kGhostMaxRatio = 2.0;
 const int kGhostConfirmFrames = 3;
 
-// 🧪 BACK-CAMERA TESTS
 const bool kMirrorBackCameraHands = false;
 
-// 🆕 Back camera default zoom. TESTED on device: 3.0x gives the same framing
-// as the front cam (hand span ≈ 0.14 vs 0.18; at 1.8x it was 0.084, too small
-// for the model). 2.6x is also close. Pick from the zoom chips.
-const double kBackCamZoom = 3.0;
+const double kBackCamZoom = 1.0;
 const List<double> kBackCamZoomSteps = [1.0, 1.3, 1.5, 1.8, 2.2, 2.6, 3.0];
 
-// 🆕 Nominal FOV constants (degrees) used only for the debug readout.
-// These are typical values — your TECNO's actual FOV is what the camera
-// reports and we don't have direct access in Flutter, so we use these as
-// reference labels for the screenshots.
 const double kFrontFovDeg = 55.0;
 const double kBackFovDeg = 70.0;
 
 const bool kLogHandSpan = true;
 
-/// 🆕 Display label: underscores → spaces for the 36 new custom signs.
 String _displayLabel(String raw) => raw.replaceAll('_', ' ');
 
 class Landmark {
@@ -208,10 +195,8 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _handTooSmall = false;
   int _processFrameCounter = 0;
 
-  // 🆕 UI throttle
   int _lastUIUpdateMs = 0;
 
-  // 🧪 Test counters
   int _secondOkStreak = 0;
   int _secondMissStreak = 0;
   bool _secondHandActive = false;
@@ -220,7 +205,6 @@ class _CameraScreenState extends State<CameraScreen> {
   int _lastEmoPredictMs = 0;
   int _lastEmoTotalMs = 0;
 
-  // 🆕 Debug strip expand/collapse
   bool _debugExpanded = false;
 
   late CameraDescription _currentCamera;
@@ -235,7 +219,6 @@ class _CameraScreenState extends State<CameraScreen> {
   String _previewSize = '?';
   String _frameSize = '?';
 
-  // 🧪 Back-camera test state
   double _backZoom = kBackCamZoom;
   bool _mirrorBack = kMirrorBackCameraHands;
   String _zoomInfo = '—';
@@ -243,11 +226,9 @@ class _CameraScreenState extends State<CameraScreen> {
   double _minZoom = 1.0;
   double _maxZoom = 1.0;
 
-  // 🆕 FOV debug readouts
-  double _fovEffectiveDeg = 0.0; // effective horizontal FOV after zoom
-  double _fovNativeDeg = 0.0; // native FOV of the current camera
+  double _fovEffectiveDeg = 0.0;
+  double _fovNativeDeg = 0.0;
 
-  // 🆕 Span readout (kept for the stats panel)
   double _spanNow = 0.0;
 
   final SignModelService _signService = SignModelService();
@@ -289,6 +270,24 @@ class _CameraScreenState extends State<CameraScreen> {
   double _lastMotion = 0.0;
   double _signBufSpan = 0.0;
 
+  // 🆕 DATA COLLECTION state
+  String _recordLabel = 'GOOD_JOB';
+  bool _recordAutoArm = false;
+  bool _emotionWasOnBeforeArm = true;
+  int _recordClipCounter = 0;
+  final Map<String, int> _recordCounts = {};
+  final TextEditingController _memberController = TextEditingController(
+    text: 'unknown',
+  );
+  String _memberName = 'unknown';
+  final Map<String, File> _captureFiles = {};
+  Future<void> _writeChain = Future.value();
+  bool _confirmBeforeSave = true;
+  List<List<double>>? _pendingSequence;
+  String? _pendingLabel;
+  bool get _hasPending => _pendingSequence != null;
+  String _savePathHint = 'Android/data/.../files/signify_capture/';
+
   int get _rawFrameSkipMod => _resIndex == 2 ? 2 : 1;
   bool get _alternateMediaPipe => true;
   int get _effectiveEmotionSkip =>
@@ -307,9 +306,16 @@ class _CameraScreenState extends State<CameraScreen> {
     _currentCamera = widget.cameras[_cameraIndex];
     _loadModels();
     _initializeCamera();
+    SharedPreferences.getInstance().then((p) async {
+      final n = p.getString('member_name');
+      if (n != null && n.isNotEmpty) {
+        _memberController.text = n;
+        _memberName = n;
+      }
+      await _scanExistingCaptureFiles();
+    });
   }
 
-  // Distance from wrist (0) to middle-finger base (9) — a rough hand size.
   double _handSpan(List<dynamic> lm) {
     final double dx = lm[0].x - lm[9].x;
     final double dy = lm[0].y - lm[9].y;
@@ -323,6 +329,12 @@ class _CameraScreenState extends State<CameraScreen> {
     try {
       await _signService.load();
       _signUsesGpu = _signService.isGpu;
+      if (_signService.labels.isNotEmpty &&
+          !_signService.labels.contains(_recordLabel)) {
+        _recordLabel = _signService.labels.length > 106
+            ? _signService.labels[106]
+            : _signService.labels[0];
+      }
     } catch (e, st) {
       debugPrint('❌ Sign Model load error: $e\n$st');
     }
@@ -366,7 +378,6 @@ class _CameraScreenState extends State<CameraScreen> {
       return;
     }
 
-    // 🆕 Back camera: zoom in to match the front camera's effective FOV.
     await _applyBackZoom();
 
     final pv = _controller!.value.previewSize;
@@ -443,8 +454,6 @@ class _CameraScreenState extends State<CameraScreen> {
       }
       _lastHandLandmarks = lms;
 
-      // 🆕 Move-closer warning using wrist→MCP span (orientation-independent)
-      // with per-camera threshold.
       if (lms.length >= 21) {
         final h0 = lms.sublist(0, 21);
         final span = _handSpan(h0);
@@ -466,8 +475,6 @@ class _CameraScreenState extends State<CameraScreen> {
     _controller!.startImageStream(_processCameraImage);
   }
 
-  // 🆕 Zoom only the back camera; front stays 1.0x.
-  // Also updates the FOV debug readout so we can compare front vs back.
   Future<void> _applyBackZoom() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
@@ -478,7 +485,6 @@ class _CameraScreenState extends State<CameraScreen> {
       final z = target.clamp(minZ, maxZ).toDouble();
       await c.setZoomLevel(z);
 
-      // 🆕 FOV debug readout
       final nativeFov = _isFrontCamera ? kFrontFovDeg : kBackFovDeg;
       final effectiveFov = nativeFov / z;
 
@@ -519,7 +525,6 @@ class _CameraScreenState extends State<CameraScreen> {
     debugPrint('🪞 MIRROR BACK = $_mirrorBack');
   }
 
-  // 🧪 Emotion ON/OFF
   void _toggleEmotion() {
     setState(() {
       _emotionOn = !_emotionOn;
@@ -562,6 +567,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _switchCamera() async {
     if (_isSwitching || widget.cameras.length < 2) return;
+    if (_hasPending) return; // don't switch mid-confirm
     setState(() {
       _isSwitching = true;
       _lastResult = null;
@@ -680,124 +686,12 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
-  void _updateSignStream() {
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final bufferLimitMs = (kSignBufferSeconds * 1000).toInt();
-    _signBuffer.removeWhere((e) => nowMs - e.key > bufferLimitMs);
-
-    if (_lastHandLandmarks.isEmpty) {
-      _signNoHandFrames++;
-      if (_signNoHandFrames >= kSignHandDropDelay) {
-        _signActive = false;
-        _signBuffer.clear();
-        _signMotionHistory.clear();
-        _lastSignPositions = null;
-        _signPredictCounter = 0;
-        _bufferState = 'idle (no hand)';
-      }
-      return;
-    }
-    _signNoHandFrames = 0;
-
-    // 🧪 Hand size / wrist position — compare FRONT vs BACK (and per zoom).
-    if (_lastHandLandmarks.length >= 21) {
-      final h0 = _lastHandLandmarks.sublist(0, 21);
-      _spanNow = _handSpan(h0);
-      if (kLogHandSpan && _processFrameCounter % 15 == 0) {
-        final zoomStr = _isFrontCamera
-            ? 'FRONT'
-            : 'BACK ${_backZoom.toStringAsFixed(1)}x mirror=$_mirrorBack';
-        final fovStr = _fovEffectiveDeg > 0
-            ? ' fov=${_fovEffectiveDeg.toStringAsFixed(0)}°'
-            : '';
-        debugPrint(
-          '📏 SPAN $zoomStr$fovStr: '
-          '${_spanNow.toStringAsFixed(3)}  '
-          'wrist=(${h0[0].x.toStringAsFixed(2)},${h0[0].y.toStringAsFixed(2)})',
-        );
-      }
-    }
-
-    final frame = List<double>.filled(kSignFeaturesPerFrame, 0.0);
-    final handCount = _lastHandLandmarks.length ~/ 21;
-    for (int h = 0; h < math.min(handCount, 2); h++) {
-      for (int i = 0; i < 21; i++) {
-        final lm = _lastHandLandmarks[h * 21 + i];
-        final base = h * 63 + i * 3;
-        double lx, ly;
-        if (_isFrontCamera) {
-          lx = 1.0 - lm.y;
-          ly = 1.0 - lm.x;
-        } else if (_mirrorBack) {
-          lx = lm.y;
-          ly = lm.x;
-        } else {
-          lx = 1.0 - lm.y;
-          ly = lm.x;
-        }
-        frame[base + 0] = lx;
-        frame[base + 1] = ly;
-        frame[base + 2] = lm.z;
-      }
-    }
-
-    double motion = 0.0;
-    if (_lastSignPositions != null) {
-      double sumSq = 0.0;
-      for (int i = 0; i < kSignFeaturesPerFrame; i++) {
-        final d = frame[i] - _lastSignPositions![i];
-        sumSq += d * d;
-      }
-      motion = math.sqrt(sumSq);
-    }
-    _lastMotion = motion;
-    _lastSignPositions = frame;
-
-    _signMotionHistory.add(motion);
-    if (_signMotionHistory.length > kSignMotionHistoryLen) {
-      _signMotionHistory.removeAt(0);
-    }
-
-    final anyMotion = _signMotionHistory.any(
-      (m) => m > kSignMotionStartThreshold,
-    );
-    if (!anyMotion) {
-      _signActive = false;
-      _signBuffer.clear();
-      _bufferState = 'idle (still)';
-      return;
-    }
-
-    _signActive = true;
-    _signBuffer.add(MapEntry(nowMs, frame));
-
-    if (_signBuffer.length >= 2) {
-      _signBufSpan = (_signBuffer.last.key - _signBuffer.first.key) / 1000.0;
-    } else {
-      _signBufSpan = 0.0;
-    }
-
-    if (nowMs < _signCooldownUntil) {
-      _bufferState = 'cooldown';
-      return;
-    }
-
-    _signPredictCounter++;
-    if (_signPredictCounter % kSignPredictEveryNFrames != 0) {
-      _bufferState = 'active buf=${_signBuffer.length}';
-      return;
-    }
-
-    _bufferState = 'active (predict)';
-    _runContinuousInference();
-  }
-
-  void _runContinuousInference() {
-    if (_signBuffer.length < kSignMinFramesToPredict) return;
+  List<List<double>>? _buildSequenceFromBuffer() {
+    if (_signBuffer.length < kSignMinFramesToPredict) return null;
 
     final int tMin = _signBuffer.first.key;
     final int tMax = _signBuffer.last.key;
-    if (tMax <= tMin) return;
+    if (tMax <= tMin) return null;
 
     bool slotEmpty(List<double> f, int h) {
       for (int k = h * 63; k < h * 63 + 63; k++) {
@@ -851,6 +745,12 @@ class _CameraScreenState extends State<CameraScreen> {
       }
       sequence.add(frame);
     }
+    return sequence;
+  }
+
+  void _runContinuousInference() {
+    final sequence = _buildSequenceFromBuffer();
+    if (sequence == null) return;
 
     final signSw = Stopwatch()..start();
     final result = _signService.predict(sequence);
@@ -915,6 +815,149 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
+  void _updateSignStream() {
+    if (_hasPending) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final bufferLimitMs = (kSignBufferSeconds * 1000).toInt();
+    _signBuffer.removeWhere((e) => nowMs - e.key > bufferLimitMs);
+
+    if (_lastHandLandmarks.isEmpty) {
+      _signNoHandFrames++;
+      if (_signNoHandFrames >= kSignHandDropDelay) {
+        if (_recordAutoArm) {
+          final seq = _buildSequenceFromBuffer();
+          if (seq != null) {
+            if (_confirmBeforeSave) {
+              setState(() {
+                _pendingSequence = seq;
+                _pendingLabel = _recordLabel;
+              });
+              _bufferState = 'pending confirm';
+              return;
+            } else {
+              _saveClip(_recordLabel, seq, 'auto_hand_drop');
+            }
+          }
+        }
+        _signActive = false;
+        _signBuffer.clear();
+        _signMotionHistory.clear();
+        _lastSignPositions = null;
+        _signPredictCounter = 0;
+        _bufferState = 'idle (no hand)';
+      }
+      return;
+    }
+    _signNoHandFrames = 0;
+
+    if (_lastHandLandmarks.length >= 21) {
+      final h0 = _lastHandLandmarks.sublist(0, 21);
+      _spanNow = _handSpan(h0);
+      if (kLogHandSpan && _processFrameCounter % 15 == 0) {
+        final zoomStr = _isFrontCamera
+            ? 'FRONT'
+            : 'BACK ${_backZoom.toStringAsFixed(1)}x mirror=$_mirrorBack';
+        final fovStr = _fovEffectiveDeg > 0
+            ? ' fov=${_fovEffectiveDeg.toStringAsFixed(0)}°'
+            : '';
+        debugPrint(
+          '📏 SPAN $zoomStr$fovStr: '
+          '${_spanNow.toStringAsFixed(3)}  '
+          'wrist=(${h0[0].x.toStringAsFixed(2)},${h0[0].y.toStringAsFixed(2)})',
+        );
+      }
+    }
+
+    final frame = List<double>.filled(kSignFeaturesPerFrame, 0.0);
+    final handCount = _lastHandLandmarks.length ~/ 21;
+    for (int h = 0; h < math.min(handCount, 2); h++) {
+      for (int i = 0; i < 21; i++) {
+        final lm = _lastHandLandmarks[h * 21 + i];
+        final base = h * 63 + i * 3;
+        double lx, ly;
+        if (_isFrontCamera) {
+          lx = 1.0 - lm.y;
+          ly = 1.0 - lm.x;
+        } else if (_mirrorBack) {
+          lx = lm.y;
+          ly = lm.x;
+        } else {
+          lx = 1.0 - lm.y;
+          ly = lm.x;
+        }
+        frame[base + 0] = lx;
+        frame[base + 1] = ly;
+        frame[base + 2] = lm.z;
+      }
+    }
+
+    double motion = 0.0;
+    if (_lastSignPositions != null) {
+      double sumSq = 0.0;
+      for (int i = 0; i < kSignFeaturesPerFrame; i++) {
+        final d = frame[i] - _lastSignPositions![i];
+        sumSq += d * d;
+      }
+      motion = math.sqrt(sumSq);
+    }
+    _lastMotion = motion;
+    _lastSignPositions = frame;
+
+    _signMotionHistory.add(motion);
+    if (_signMotionHistory.length > kSignMotionHistoryLen) {
+      _signMotionHistory.removeAt(0);
+    }
+
+    final anyMotion = _signMotionHistory.any(
+      (m) => m > kSignMotionStartThreshold,
+    );
+    if (!anyMotion) {
+      if (_recordAutoArm) {
+        final seq = _buildSequenceFromBuffer();
+        if (seq != null) {
+          if (_confirmBeforeSave) {
+            setState(() {
+              _pendingSequence = seq;
+              _pendingLabel = _recordLabel;
+            });
+            _bufferState = 'pending confirm';
+            return;
+          } else {
+            _saveClip(_recordLabel, seq, 'auto_still');
+          }
+        }
+      }
+      _signActive = false;
+      _signBuffer.clear();
+      _bufferState = 'idle (still)';
+      return;
+    }
+
+    _signActive = true;
+    _signBuffer.add(MapEntry(nowMs, frame));
+
+    if (_signBuffer.length >= 2) {
+      _signBufSpan = (_signBuffer.last.key - _signBuffer.first.key) / 1000.0;
+    } else {
+      _signBufSpan = 0.0;
+    }
+
+    if (nowMs < _signCooldownUntil) {
+      _bufferState = 'cooldown';
+      return;
+    }
+
+    _signPredictCounter++;
+    if (_signPredictCounter % kSignPredictEveryNFrames != 0) {
+      _bufferState = 'active buf=${_signBuffer.length}';
+      return;
+    }
+
+    _bufferState = 'active (predict)';
+    _runContinuousInference();
+  }
+
   void _resetSignStream() {
     _signBuffer.clear();
     _lastSignPositions = null;
@@ -930,9 +973,250 @@ class _CameraScreenState extends State<CameraScreen> {
     _lastSign = '—';
   }
 
-  // ════════════════════════════════════════════════════════════════
-  // 🆕 v12.3 EMOTION INFERENCE — 3-input
-  // ════════════════════════════════════════════════════════════════
+  // ════════════════════════════════════════════════════════════════════
+  // 🆕 DATA COLLECTION HELPERS
+  // ════════════════════════════════════════════════════════════════════
+  String _encodeSequenceBase64(List<List<double>> sequence) {
+    final flat = <double>[];
+    for (final row in sequence) {
+      flat.addAll(row);
+    }
+    return base64Encode(Float32List.fromList(flat).buffer.asUint8List());
+  }
+
+  void _cycleRecordLabel(int dir) {
+    final labels = _signService.labels;
+    if (labels.isEmpty) return;
+    int idx = labels.indexOf(_recordLabel);
+    if (idx < 0) idx = labels.length > 106 ? 106 : 0;
+    final newIdx = (idx + dir + labels.length) % labels.length;
+    setState(() => _recordLabel = labels[newIdx]);
+  }
+
+  void _jumpToLabel(int index) {
+    final labels = _signService.labels;
+    if (labels.isEmpty) return;
+    final clamped = index.clamp(0, labels.length - 1);
+    setState(() => _recordLabel = labels[clamped]);
+  }
+
+  void _manualSaveClip() {
+    final seq = _buildSequenceFromBuffer();
+    if (seq == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('❌ Buffer too short — do the sign first'),
+            duration: Duration(milliseconds: 1200),
+          ),
+        );
+      }
+      return;
+    }
+    if (_confirmBeforeSave) {
+      setState(() {
+        _pendingSequence = seq;
+        _pendingLabel = _recordLabel;
+      });
+    } else {
+      _saveClip(_recordLabel, seq, 'manual');
+    }
+  }
+
+  void _enqueueWrite(Future<void> Function() fn) {
+    _writeChain = _writeChain.then<void>((_) async {
+      try {
+        await fn();
+      } catch (e) {
+        debugPrint('❌ capture write error: $e');
+      }
+    });
+  }
+
+  Future<Directory> _captureDir() async {
+    final baseDir =
+        await getExternalStorageDirectory() ??
+        await getApplicationDocumentsDirectory();
+    final capDir = Directory('${baseDir.path}/signify_capture');
+    if (!await capDir.exists()) await capDir.create(recursive: true);
+    return capDir;
+  }
+
+  Future<File> _getCaptureFile() async {
+    final cam = _isFrontCamera ? 'front' : 'back';
+    final existing = _captureFiles[cam];
+    if (existing != null && await existing.exists()) return existing;
+    final capDir = await _captureDir();
+    final safe = _memberName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final f = File('${capDir.path}/${safe}_${cam}.txt');
+    _captureFiles[cam] = f;
+    return f;
+  }
+
+  Future<void> _scanExistingCaptureFiles() async {
+    final memberSnapshot = _memberName;
+    final safe = memberSnapshot.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final capDir = await _captureDir();
+    int total = 0;
+    final counts = <String, int>{};
+    await for (final f in capDir.list()) {
+      if (f is File && f.path.endsWith('.txt')) {
+        final name = f.path.split('/').last;
+        if (!name.startsWith('${safe}_')) continue;
+        try {
+          final text = await f.readAsString();
+          final matches = RegExp(
+            r'^label=(.+)$',
+            multiLine: true,
+          ).allMatches(text);
+          for (final m in matches) {
+            final label = m.group(1)?.trim();
+            if (label != null) {
+              counts[label] = (counts[label] ?? 0) + 1;
+              total++;
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    if (mounted && _memberName == memberSnapshot) {
+      setState(() {
+        _recordCounts
+          ..clear()
+          ..addAll(counts);
+        _recordClipCounter = total;
+        final idx = capDir.path.indexOf('Android/');
+        _savePathHint = idx >= 0
+            ? capDir.path.substring(idx)
+            : 'signify_capture/';
+      });
+      debugPrint('📂 Restored counters: $total clips, ${counts.length} labels');
+    }
+  }
+
+  void _saveClip(String label, List<List<double>> sequence, String trigger) {
+    _recordClipCounter++;
+    _recordCounts[label] = (_recordCounts[label] ?? 0) + 1;
+
+    final cam = _isFrontCamera ? 'front' : 'back';
+    final b64 = _encodeSequenceBase64(sequence);
+    final clipId = DateTime.now().microsecondsSinceEpoch;
+
+    final buf = StringBuffer();
+    buf.writeln('===CLIP_START===');
+    buf.writeln('label=$label');
+    buf.writeln('member=$_memberName');
+    buf.writeln('cam=$cam');
+    buf.writeln('clip_id=$clipId');
+    buf.writeln('zoom=${_zoomNow.toStringAsFixed(2)}');
+    buf.writeln('frames=${sequence.length}');
+    buf.writeln('features=${sequence[0].length}');
+    buf.writeln('clip_index=$_recordClipCounter');
+    buf.writeln('trigger=$trigger');
+    buf.writeln('timestamp=${DateTime.now().toIso8601String()}');
+    buf.writeln('data_b64:');
+    const chunk = 900;
+    for (int i = 0; i < b64.length; i += chunk) {
+      final end = (i + chunk < b64.length) ? i + chunk : b64.length;
+      buf.writeln(b64.substring(i, end));
+    }
+    buf.writeln('===CLIP_END===');
+    final payload = buf.toString();
+
+    _enqueueWrite(() async {
+      final f = await _getCaptureFile();
+      await f.writeAsString(payload, mode: FileMode.append, flush: true);
+      debugPrint('💾 clip #$_recordClipCounter → ${f.path}');
+    });
+
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '💾 #$_recordClipCounter  $label  (${_recordCounts[label]} total)',
+          ),
+          duration: const Duration(milliseconds: 900),
+        ),
+      );
+    }
+  }
+
+  Future<void> _undoLastClip() async {
+    final f = await _getCaptureFile();
+    if (!await f.exists()) return;
+    final text = await f.readAsString();
+    final startIdx = text.lastIndexOf('===CLIP_START===');
+    final endIdx = text.lastIndexOf('===CLIP_END===');
+    if (startIdx < 0 || endIdx < 0) return;
+    final block = text.substring(startIdx, endIdx + '===CLIP_END==='.length);
+    final label = RegExp(
+      r'^label=(.+)$',
+      multiLine: true,
+    ).firstMatch(block)?.group(1);
+    await f.writeAsString(text.substring(0, startIdx), flush: true);
+    if (label != null) {
+      _recordCounts[label] = math.max(0, (_recordCounts[label] ?? 0) - 1);
+    }
+    _recordClipCounter = math.max(0, _recordClipCounter - 1);
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('↩️ Undid last clip'),
+          duration: Duration(milliseconds: 800),
+        ),
+      );
+    }
+  }
+
+  Future<void> _shareCaptureFile() async {
+    final files = <XFile>[];
+    final capDir = await _captureDir();
+    await for (final f in capDir.list()) {
+      if (f is File && f.path.endsWith('.txt')) {
+        files.add(XFile(f.path));
+      }
+    }
+    if (files.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('No capture files yet')));
+      }
+      return;
+    }
+    await Share.shareXFiles(files, text: 'Signify capture — $_memberName');
+  }
+
+  void _acceptPending() {
+    final seq = _pendingSequence;
+    final label = _pendingLabel;
+    if (seq == null || label == null) return;
+    _saveClip(label, seq, 'confirm');
+    setState(() {
+      _pendingSequence = null;
+      _pendingLabel = null;
+    });
+    _resetSignStream();
+  }
+
+  void _redoPending() {
+    setState(() {
+      _pendingSequence = null;
+      _pendingLabel = null;
+    });
+    _resetSignStream();
+  }
+
+  void _skipPending() {
+    setState(() {
+      _pendingSequence = null;
+      _pendingLabel = null;
+    });
+    _resetSignStream();
+  }
+
   Future<void> _runEmotionInference(
     CameraImage image,
     List<Landmark> faceLandmarks,
@@ -1098,6 +1382,7 @@ class _CameraScreenState extends State<CameraScreen> {
     _handPlugin?.dispose();
     _signService.dispose();
     _emotionService.dispose();
+    _memberController.dispose();
     super.dispose();
   }
 
@@ -1226,7 +1511,100 @@ class _CameraScreenState extends State<CameraScreen> {
                 ),
               ),
             ),
+          if (_hasPending) _buildConfirmOverlay(),
         ],
+      ),
+    );
+  }
+
+  Widget _buildConfirmOverlay() {
+    final matched = _lastSign == (_pendingLabel ?? '');
+    return Positioned.fill(
+      child: Container(
+        color: Colors.black54,
+        child: Center(
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 36),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.94),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.cyanAccent, width: 2),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'CONFIRM CLIP',
+                  style: TextStyle(
+                    color: Colors.cyanAccent,
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  _displayLabel(_pendingLabel ?? '—'),
+                  style: const TextStyle(
+                    color: Colors.yellowAccent,
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'model: ${_displayLabel(_lastSign)} '
+                  '(${(_lastSignConf * 100).toStringAsFixed(0)}%)',
+                  style: TextStyle(
+                    color: matched ? Colors.greenAccent : Colors.orangeAccent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${_pendingSequence!.length} frames · '
+                  '${_pendingSequence![0].length} feats',
+                  style: const TextStyle(color: Colors.white54, fontSize: 9),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _confirmBtn('✓ ACCEPT', Colors.green, _acceptPending),
+                    const SizedBox(width: 8),
+                    _confirmBtn('↻ REDO', Colors.orange, _redoPending),
+                    const SizedBox(width: 8),
+                    _confirmBtn('✕ SKIP', Colors.grey, _skipPending),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _confirmBtn(String text, Color color, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          text,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
       ),
     );
   }
@@ -1270,7 +1648,7 @@ class _CameraScreenState extends State<CameraScreen> {
         if (_debugExpanded) ...[
           const SizedBox(height: 6),
           Container(
-            width: 185,
+            width: 205,
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
               color: Colors.black.withOpacity(0.85),
@@ -1281,6 +1659,260 @@ class _CameraScreenState extends State<CameraScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
+                // 🆕 DATA COLLECTION
+                const Text(
+                  'DATA COLLECTION',
+                  style: TextStyle(
+                    color: Colors.amber,
+                    fontSize: 9,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 1.2,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                TextField(
+                  controller: _memberController,
+                  style: const TextStyle(color: Colors.white, fontSize: 9),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 3,
+                    ),
+                    hintText: 'member name',
+                    hintStyle: TextStyle(color: Colors.white38, fontSize: 9),
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (v) {
+                    final newName = v.trim().isEmpty ? 'unknown' : v.trim();
+                    if (newName == _memberName) return;
+                    _memberName = newName;
+                    _captureFiles.clear();
+                    _pendingSequence = null;
+                    _pendingLabel = null;
+                    SharedPreferences.getInstance().then(
+                      (p) => p.setString('member_name', _memberName),
+                    );
+                    _scanExistingCaptureFiles();
+                  },
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    GestureDetector(
+                      onTap: () => _cycleRecordLabel(-1),
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        color: Colors.white24,
+                        child: const Icon(
+                          Icons.chevron_left,
+                          size: 14,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 4,
+                        ),
+                        color: Colors.white12,
+                        child: Text(
+                          _recordLabel,
+                          style: const TextStyle(
+                            color: Colors.yellowAccent,
+                            fontSize: 8,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          maxLines: 1,
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => _cycleRecordLabel(1),
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        color: Colors.white24,
+                        child: const Icon(
+                          Icons.chevron_right,
+                          size: 14,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _jumpChip(
+                        'FSL',
+                        Colors.blueGrey,
+                        () => _jumpToLabel(0),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Expanded(
+                      child: _jumpChip(
+                        'REST',
+                        Colors.redAccent,
+                        () => _jumpToLabel(105),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Expanded(
+                      child: _jumpChip(
+                        'CUST',
+                        Colors.teal,
+                        () => _jumpToLabel(106),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                GestureDetector(
+                  onTap: () => setState(() {
+                    _recordAutoArm = !_recordAutoArm;
+                    if (_recordAutoArm) {
+                      _emotionWasOnBeforeArm = _emotionOn;
+                      if (_emotionOn) _toggleEmotion();
+                    } else {
+                      if (_emotionWasOnBeforeArm && !_emotionOn) {
+                        _toggleEmotion();
+                      }
+                    }
+                  }),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    decoration: BoxDecoration(
+                      color: _recordAutoArm ? Colors.redAccent : Colors.white24,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      _recordAutoArm
+                          ? '● ARMED (tap to disarm)'
+                          : 'ARM AUTO-SAVE',
+                      style: TextStyle(
+                        color: _recordAutoArm ? Colors.white : Colors.white70,
+                        fontSize: 8,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                GestureDetector(
+                  onTap: () =>
+                      setState(() => _confirmBeforeSave = !_confirmBeforeSave),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    decoration: BoxDecoration(
+                      color: _confirmBeforeSave
+                          ? Colors.purple
+                          : Colors.white24,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      _confirmBeforeSave ? '✓ CONFIRM: ON' : 'CONFIRM: OFF',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 8,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                GestureDetector(
+                  onTap: _manualSaveClip,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    decoration: BoxDecoration(
+                      color: Colors.green,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text(
+                      'SAVE NOW',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 8,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: _undoLastClip,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          decoration: BoxDecoration(
+                            color: Colors.orange.withOpacity(0.85),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'UNDO',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 8,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: _shareCaptureFile,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          decoration: BoxDecoration(
+                            color: Colors.blueAccent,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'SHARE',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 8,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  _savePathHint,
+                  style: const TextStyle(color: Colors.white38, fontSize: 7),
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  'this label: ${_recordCounts[_recordLabel] ?? 0}  ·  total: $_recordClipCounter',
+                  style: const TextStyle(color: Colors.white70, fontSize: 8),
+                ),
+                const Divider(color: Colors.white24, height: 8),
                 const Text(
                   'PERF PROFILE',
                   style: TextStyle(
@@ -1457,6 +2089,28 @@ class _CameraScreenState extends State<CameraScreen> {
     );
   }
 
+  Widget _jumpChip(String label, Color color, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 8,
+            fontWeight: FontWeight.bold,
+          ),
+          textAlign: TextAlign.center,
+        ),
+      ),
+    );
+  }
+
   Widget _tinyProb(String label, double p) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
@@ -1627,7 +2281,6 @@ class _CameraScreenState extends State<CameraScreen> {
             'Frame: $_frameSize',
             style: const TextStyle(color: Colors.white70, fontSize: 10),
           ),
-          // 🆕 FOV debug readout — compare FRONT vs BACK
           Text(
             '📷 FOV ${_isFrontCamera ? "F" : "B"}: '
             '${_fovNativeDeg.toStringAsFixed(0)}° native '
