@@ -118,7 +118,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double get _minHandSpan =>
       _isFrontCamera ? kMinHandSpanFront : kMinHandSpanBack;
 
-  // 🆕 FPS gate for hand dots: >= 20 fps → 21 pts + skeleton, < 20 → 6 dots
   bool get _showFullHandPts => _fps >= kFullHandMinFps;
 
   @override
@@ -578,7 +577,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     return base64Encode(Float32List.fromList(flat).buffer.asUint8List());
   }
 
-  void _enqueueWrite(Future<void> Function() fn) {
+  /// 🆕 Returns a Future so undo can serialize with saves.
+  Future<void> _enqueueWrite(Future<void> Function() fn) {
     _writeChain = _writeChain.then<void>((_) async {
       try {
         await fn();
@@ -586,6 +586,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
         debugPrint('❌ capture write error: $e');
       }
     });
+    return _writeChain;
   }
 
   Future<Directory> _captureDir() async {
@@ -597,15 +598,22 @@ class _CaptureScreenState extends State<CaptureScreen> {
     return capDir;
   }
 
-  Future<File> _getCaptureFile() async {
-    final cam = _isFrontCamera ? 'front' : 'back';
-    final existing = _captureFiles[cam];
+  /// 🆕 File for a specific member+cam (captured at save time — immune to a
+  /// member-name change while the async write is still queued).
+  Future<File> _getCaptureFileFor(String member, String cam) async {
+    final safe = member.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final key = '${safe}_$cam';
+    final existing = _captureFiles[key];
     if (existing != null && await existing.exists()) return existing;
     final capDir = await _captureDir();
-    final safe = _memberName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    final f = File('${capDir.path}/${safe}_${cam}.txt');
-    _captureFiles[cam] = f;
+    final f = File('${capDir.path}/$key.txt');
+    _captureFiles[key] = f;
     return f;
+  }
+
+  Future<File> _getCaptureFile() async {
+    final cam = _isFrontCamera ? 'front' : 'back';
+    return _getCaptureFileFor(_memberName, cam);
   }
 
   Future<void> _scanExistingCaptureFiles() async {
@@ -649,23 +657,28 @@ class _CaptureScreenState extends State<CaptureScreen> {
   }
 
   void _saveClip(String label, List<List<double>> sequence, String trigger) {
-    _recordClipCounter++;
+    final clipIndex = _recordClipCounter + 1;
+    _recordClipCounter = clipIndex;
     _recordCounts[label] = (_recordCounts[label] ?? 0) + 1;
 
+    // 🆕 capture member+cam synchronously so a mid-write member change
+    //    cannot route this clip to the wrong file.
+    final memberAtSave = _memberName;
     final cam = _isFrontCamera ? 'front' : 'back';
+
     final b64 = _encodeSequenceBase64(sequence);
     final clipId = DateTime.now().microsecondsSinceEpoch;
 
     final buf = StringBuffer();
     buf.writeln('===CLIP_START===');
     buf.writeln('label=$label');
-    buf.writeln('member=$_memberName');
+    buf.writeln('member=$memberAtSave');
     buf.writeln('cam=$cam');
     buf.writeln('clip_id=$clipId');
     buf.writeln('zoom=1.00');
     buf.writeln('frames=${sequence.length}');
     buf.writeln('features=${sequence[0].length}');
-    buf.writeln('clip_index=$_recordClipCounter');
+    buf.writeln('clip_index=$clipIndex');
     buf.writeln('trigger=$trigger');
     buf.writeln('timestamp=${DateTime.now().toIso8601String()}');
     buf.writeln('data_b64:');
@@ -678,9 +691,9 @@ class _CaptureScreenState extends State<CaptureScreen> {
     final payload = buf.toString();
 
     _enqueueWrite(() async {
-      final f = await _getCaptureFile();
+      final f = await _getCaptureFileFor(memberAtSave, cam);
       await f.writeAsString(payload, mode: FileMode.append, flush: true);
-      debugPrint('💾 clip #$_recordClipCounter → ${f.path}');
+      debugPrint('💾 clip #$clipIndex → ${f.path}');
     });
 
     if (mounted) {
@@ -688,7 +701,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '💾 #$_recordClipCounter  $label  (${_recordCounts[label]} total)',
+            '💾 #$clipIndex  $label  (${_recordCounts[label]} total)',
           ),
           duration: const Duration(milliseconds: 900),
         ),
@@ -696,23 +709,34 @@ class _CaptureScreenState extends State<CaptureScreen> {
     }
   }
 
+  /// 🆕 Undo is now serialized in the same write chain as saves, so tapping
+  /// ACCEPT then immediately UNDO cannot race with the pending append.
   Future<void> _undoLastClip() async {
-    final f = await _getCaptureFile();
-    if (!await f.exists()) return;
-    final text = await f.readAsString();
-    final startIdx = text.lastIndexOf('===CLIP_START===');
-    final endIdx = text.lastIndexOf('===CLIP_END===');
-    if (startIdx < 0 || endIdx < 0) return;
-    final block = text.substring(startIdx, endIdx + '===CLIP_END==='.length);
-    final label = RegExp(
-      r'^label=(.+)$',
-      multiLine: true,
-    ).firstMatch(block)?.group(1);
-    await f.writeAsString(text.substring(0, startIdx), flush: true);
-    if (label != null) {
-      _recordCounts[label] = math.max(0, (_recordCounts[label] ?? 0) - 1);
+    String? removedLabel;
+
+    await _enqueueWrite(() async {
+      final f = await _getCaptureFile();
+      if (!await f.exists()) return;
+      final text = await f.readAsString();
+      final startIdx = text.lastIndexOf('===CLIP_START===');
+      final endIdx = text.lastIndexOf('===CLIP_END===');
+      if (startIdx < 0 || endIdx < 0) return;
+      final block = text.substring(startIdx, endIdx + '===CLIP_END==='.length);
+      removedLabel = RegExp(
+        r'^label=(.+)$',
+        multiLine: true,
+      ).firstMatch(block)?.group(1);
+      await f.writeAsString(text.substring(0, startIdx), flush: true);
+    });
+
+    if (removedLabel != null) {
+      _recordCounts[removedLabel!] = math.max(
+        0,
+        (_recordCounts[removedLabel] ?? 0) - 1,
+      );
+      _recordClipCounter = math.max(0, _recordClipCounter - 1);
     }
-    _recordClipCounter = math.max(0, _recordClipCounter - 1);
+
     if (mounted) {
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
@@ -773,6 +797,31 @@ class _CaptureScreenState extends State<CaptureScreen> {
     await _startCamera();
   }
 
+  /// 🆕 Fully release camera + MediaPipe before the screen pops, so DEBUG
+  /// gets a clean native camera session when it re-initializes.
+  Future<void> _releaseCamera() async {
+    _countdownTimer?.cancel();
+    _captureWindowTimer?.cancel();
+
+    try {
+      await _handSub?.cancel();
+    } catch (_) {}
+    _handSub = null;
+
+    try {
+      await _controller?.stopImageStream();
+    } catch (_) {}
+    try {
+      await _controller?.dispose();
+    } catch (_) {}
+    _controller = null;
+
+    try {
+      _handPlugin?.dispose();
+    } catch (_) {}
+    _handPlugin = null;
+  }
+
   @override
   void dispose() {
     _countdownTimer?.cancel();
@@ -792,165 +841,172 @@ class _CaptureScreenState extends State<CaptureScreen> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        title: Text(
-          'Signify Capture — $_memberName (${_isFrontCamera ? "F" : "B"})',
-          style: const TextStyle(fontSize: 14),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.cameraswitch),
-            onPressed: _isSwitching ? null : _switchCamera,
-            tooltip: 'Flip camera',
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (bool didPop, Object? result) async {
+        if (didPop) return;
+        await _releaseCamera();
+        if (mounted) Navigator.of(context).pop();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          title: Text(
+            'Signify Capture — $_memberName (${_isFrontCamera ? "F" : "B"})',
+            style: const TextStyle(fontSize: 14),
           ),
-        ],
-      ),
-      body: Stack(
-        children: [
-          Column(
-            children: [
-              // ── Camera preview ──
-              Expanded(
-                flex: 5,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ClipRect(
-                      child: FittedBox(
-                        fit: BoxFit.cover,
-                        child: SizedBox(
-                          width: ctrl.value.previewSize!.height,
-                          height: ctrl.value.previewSize!.width,
-                          child: CameraPreview(ctrl),
-                        ),
-                      ),
-                    ),
-                    if (_handLandmarks.isNotEmpty)
-                      IgnorePointer(
-                        child: CustomPaint(
-                          painter: _HandPainter(
-                            handLandmarks: _handLandmarks,
-                            previewSize: ctrl.value.previewSize!,
-                            isFrontCamera: _isFrontCamera,
-                            // 🆕 FPS ≥ 20 → 21 pts + skeleton, else 6 dots
-                            showFullHand: _showFullHandPts,
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.cameraswitch),
+              onPressed: _isSwitching ? null : _switchCamera,
+              tooltip: 'Flip camera',
+            ),
+          ],
+        ),
+        body: Stack(
+          children: [
+            Column(
+              children: [
+                // ── Camera preview ──
+                Expanded(
+                  flex: 5,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ClipRect(
+                        child: FittedBox(
+                          fit: BoxFit.cover,
+                          child: SizedBox(
+                            width: ctrl.value.previewSize!.height,
+                            height: ctrl.value.previewSize!.width,
+                            child: CameraPreview(ctrl),
                           ),
                         ),
                       ),
-                    if (_handTooSmall && _lastHandSpan > 0)
-                      Positioned(
-                        bottom: 10,
-                        left: 0,
-                        right: 0,
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.orange.withOpacity(0.9),
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            child: const Text(
-                              '✋ Move closer',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 12,
-                              ),
+                      if (_handLandmarks.isNotEmpty)
+                        IgnorePointer(
+                          child: CustomPaint(
+                            painter: _HandPainter(
+                              handLandmarks: _handLandmarks,
+                              previewSize: ctrl.value.previewSize!,
+                              isFrontCamera: _isFrontCamera,
+                              showFullHand: _showFullHandPts,
                             ),
                           ),
                         ),
-                      ),
-                    // FPS + status
-                    Positioned(
-                      top: 8,
-                      left: 8,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          '${_fps.toStringAsFixed(0)} fps · '
-                          '${_handLandmarks.length ~/ 21} hand(s)',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ),
-                    // Countdown
-                    if (_countdownValue != null)
-                      Positioned.fill(
-                        child: Container(
-                          color: Colors.black54,
+                      if (_handTooSmall && _lastHandSpan > 0)
+                        Positioned(
+                          bottom: 10,
+                          left: 0,
+                          right: 0,
                           child: Center(
-                            child: Text(
-                              '$_countdownValue',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 140,
-                                fontWeight: FontWeight.bold,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.orange.withOpacity(0.9),
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: const Text(
+                                '✋ Move closer',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    // Recording banner
-                    if (_capturingWindow)
+                      // FPS + status
                       Positioned(
-                        top: 40,
-                        left: 0,
-                        right: 0,
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 18,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.red,
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Text(
-                              '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
+                        top: 8,
+                        left: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '${_fps.toStringAsFixed(0)} fps · '
+                            '${_handLandmarks.length ~/ 21} hand(s)',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
                         ),
                       ),
-                  ],
-                ),
-              ),
-              // ── Record panel ──
-              Expanded(
-                flex: 5,
-                child: Container(
-                  color: const Color(0xFF1A1A1A),
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(12),
-                    child: _buildRecordPanel(),
+                      // Countdown
+                      if (_countdownValue != null)
+                        Positioned.fill(
+                          child: Container(
+                            color: Colors.black54,
+                            child: Center(
+                              child: Text(
+                                '$_countdownValue',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 140,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      // Recording banner
+                      if (_capturingWindow)
+                        Positioned(
+                          top: 40,
+                          left: 0,
+                          right: 0,
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.red,
+                                borderRadius: BorderRadius.circular(18),
+                              ),
+                              child: Text(
+                                '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-              ),
-            ],
-          ),
-          if (_hasPending) _buildConfirmOverlay(),
-        ],
+                // ── Record panel ──
+                Expanded(
+                  flex: 5,
+                  child: Container(
+                    color: const Color(0xFF1A1A1A),
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(12),
+                      child: _buildRecordPanel(),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_hasPending) _buildConfirmOverlay(),
+          ],
+        ),
       ),
     );
   }

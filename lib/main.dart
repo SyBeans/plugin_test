@@ -317,7 +317,10 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _initializeCamera() async {
     final status = await Permission.camera.request();
-    if (status != PermissionStatus.granted) return;
+    if (status != PermissionStatus.granted) {
+      if (mounted) setState(() => _isSwitching = false);
+      return;
+    }
 
     if (_controller != null) {
       try {
@@ -339,6 +342,7 @@ class _CameraScreenState extends State<CameraScreen> {
       await _controller!.initialize();
     } catch (e) {
       debugPrint('Camera init failed: $e');
+      if (mounted) setState(() => _isSwitching = false);
       return;
     }
 
@@ -554,24 +558,52 @@ class _CameraScreenState extends State<CameraScreen> {
     await _initializeCamera();
   }
 
+  /// 🆕 Release EVERYTHING before pushing CaptureScreen, so its own camera
+  /// controller does not collide with DEBUG's (CAMERA_IN_USE) and only one
+  /// MediaPipe GPU instance exists at a time. On return, wait a moment for
+  /// CaptureScreen's native camera to fully close, then rebuild.
   Future<void> _openCaptureScreen() async {
     if (_isSwitching) return;
+    setState(() => _isSwitching = true);
+
     try {
       await _controller?.stopImageStream();
     } catch (_) {}
-    // 🆕 release the camera before CaptureScreen tries to take it
     try {
       await _controller?.dispose();
     } catch (_) {}
     _controller = null;
+
+    try {
+      await _handSub?.cancel();
+    } catch (_) {}
+    _handSub = null;
+
+    try {
+      _faceDetector?.dispose();
+    } catch (_) {}
+    _faceDetector = null;
+
+    try {
+      _handPlugin?.dispose();
+    } catch (_) {}
+    _handPlugin = null;
+
     _lastHandLandmarks = [];
     _lastFaceLandmarks = [];
     _lastResult = null;
+    _resetSignStream();
+
     if (!mounted) return;
+
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const CaptureScreen()),
     );
+
+    // 🆕 Give Android time to finish releasing CaptureScreen's camera
+    //    before DEBUG requests a new preview surface.
+    await Future.delayed(const Duration(milliseconds: 500));
     if (mounted) await _initializeCamera();
   }
 
