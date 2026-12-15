@@ -14,7 +14,7 @@ const String kEmotionAsset = 'assets/models/emotion_model.tflite';
 const bool kEmotionUseGpu = false;
 
 // CPU threads. 0 = untouched default (what the app used so far). The sign model uses 4.
-const int kEmotionCpuThreads = 4;
+const int kEmotionCpuThreads = 2;
 
 class EmotionModelService {
   Interpreter? _interpreter;
