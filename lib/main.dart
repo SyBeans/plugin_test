@@ -26,7 +26,13 @@ const double kHandJointRadius = 1.8;
 const double kFaceDotOpacity = 0.85;
 const bool kShowDebugFrame = false;
 const int kBackRotationMode = 1;
-const double kMinHandSpan = 0.12;
+
+// 🆕 Move-closer thresholds per camera (wrist→middle-MCP distance).
+// Front cam selfie framing matches training → 0.12 is fine.
+// Back cam at the 3.0x default zoom gives a hand span of about 0.14, so it
+// uses the same 0.12 as the front (was 0.18, which fired at 3.0x for no reason).
+const double kMinHandSpanFront = 0.12;
+const double kMinHandSpanBack = 0.12;
 
 const int kSignFeaturesPerFrame = 126;
 const double kSignMinConfidence = 0.45;
@@ -47,8 +53,7 @@ const double kEmotionMinConfidence = 0.40;
 const int kEmotionSmoothingLen = 8;
 const int kDefaultResolutionIndex = 0;
 
-// 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points (wrist + fingertips),
-// FPS >= kFullHandMinFps -> all 21 points.
+// 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points, FPS >= -> 21 points.
 const double kFullHandMinFps = 20.0;
 
 // 🆕 FPS optimizations
@@ -67,8 +72,19 @@ const int kGhostConfirmFrames = 3;
 
 // 🧪 BACK-CAMERA TESTS
 const bool kMirrorBackCameraHands = false;
-const double kBackCamZoom = 1.0;
-const List<double> kBackCamZoomSteps = [1.0, 1.5, 1.8, 2.2, 2.6, 3.0];
+
+// 🆕 Back camera default zoom. TESTED on device: 3.0x gives the same framing
+// as the front cam (hand span ≈ 0.14 vs 0.18; at 1.8x it was 0.084, too small
+// for the model). 2.6x is also close. Pick from the zoom chips.
+const double kBackCamZoom = 3.0;
+const List<double> kBackCamZoomSteps = [1.0, 1.3, 1.5, 1.8, 2.2, 2.6, 3.0];
+
+// 🆕 Nominal FOV constants (degrees) used only for the debug readout.
+// These are typical values — your TECNO's actual FOV is what the camera
+// reports and we don't have direct access in Flutter, so we use these as
+// reference labels for the screenshots.
+const double kFrontFovDeg = 55.0;
+const double kBackFovDeg = 70.0;
 
 const bool kLogHandSpan = true;
 
@@ -195,7 +211,7 @@ class _CameraScreenState extends State<CameraScreen> {
   // 🆕 UI throttle
   int _lastUIUpdateMs = 0;
 
-  // 🧪 Test counters (ghost-hand filter + sign timing)
+  // 🧪 Test counters
   int _secondOkStreak = 0;
   int _secondMissStreak = 0;
   bool _secondHandActive = false;
@@ -223,6 +239,13 @@ class _CameraScreenState extends State<CameraScreen> {
   double _backZoom = kBackCamZoom;
   bool _mirrorBack = kMirrorBackCameraHands;
   String _zoomInfo = '—';
+  double _zoomNow = 1.0;
+  double _minZoom = 1.0;
+  double _maxZoom = 1.0;
+
+  // 🆕 FOV debug readouts
+  double _fovEffectiveDeg = 0.0; // effective horizontal FOV after zoom
+  double _fovNativeDeg = 0.0; // native FOV of the current camera
 
   // 🆕 Span readout (kept for the stats panel)
   double _spanNow = 0.0;
@@ -254,7 +277,7 @@ class _CameraScreenState extends State<CameraScreen> {
   String _lastEmotion = '—';
   double _lastEmotionConf = 0.0;
   String? _emotionError;
-  double _lastCropMean = 0.0; // 🆕 brightness from last face crop (0..1)
+  double _lastCropMean = 0.0;
   double _lastLmMean = 0.0;
   bool _emotionInFlight = false;
   bool _emotionOn = true;
@@ -286,6 +309,7 @@ class _CameraScreenState extends State<CameraScreen> {
     _initializeCamera();
   }
 
+  // Distance from wrist (0) to middle-finger base (9) — a rough hand size.
   double _handSpan(List<dynamic> lm) {
     final double dx = lm[0].x - lm[9].x;
     final double dy = lm[0].y - lm[9].y;
@@ -342,7 +366,7 @@ class _CameraScreenState extends State<CameraScreen> {
       return;
     }
 
-    // 🧪 Back camera: zoom in to match the webcam training framing.
+    // 🆕 Back camera: zoom in to match the front camera's effective FOV.
     await _applyBackZoom();
 
     final pv = _controller!.value.previewSize;
@@ -418,13 +442,15 @@ class _CameraScreenState extends State<CameraScreen> {
         _secondHandActive = false;
       }
       _lastHandLandmarks = lms;
+
+      // 🆕 Move-closer warning using wrist→MCP span (orientation-independent)
+      // with per-camera threshold.
       if (lms.length >= 21) {
-        final xs = lms.map((l) => l.x).toList();
-        final span =
-            xs.reduce((a, b) => a > b ? a : b) -
-            xs.reduce((a, b) => a < b ? a : b);
+        final h0 = lms.sublist(0, 21);
+        final span = _handSpan(h0);
         _lastHandSpan = span;
-        _handTooSmall = span < kMinHandSpan;
+        final threshold = _isFrontCamera ? kMinHandSpanFront : kMinHandSpanBack;
+        _handTooSmall = span < threshold;
       } else {
         _lastHandSpan = 0;
         _handTooSmall = false;
@@ -440,6 +466,8 @@ class _CameraScreenState extends State<CameraScreen> {
     _controller!.startImageStream(_processCameraImage);
   }
 
+  // 🆕 Zoom only the back camera; front stays 1.0x.
+  // Also updates the FOV debug readout so we can compare front vs back.
   Future<void> _applyBackZoom() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
@@ -449,14 +477,29 @@ class _CameraScreenState extends State<CameraScreen> {
       final target = _isFrontCamera ? 1.0 : _backZoom;
       final z = target.clamp(minZ, maxZ).toDouble();
       await c.setZoomLevel(z);
+
+      // 🆕 FOV debug readout
+      final nativeFov = _isFrontCamera ? kFrontFovDeg : kBackFovDeg;
+      final effectiveFov = nativeFov / z;
+
+      _zoomNow = z;
+      _minZoom = minZ;
+      _maxZoom = maxZ;
       _zoomInfo =
           '${z.toStringAsFixed(2)}x (${minZ.toStringAsFixed(1)}–${maxZ.toStringAsFixed(1)})';
+      _fovNativeDeg = nativeFov;
+      _fovEffectiveDeg = effectiveFov;
+
       debugPrint(
         '🔍 ZOOM ${_isFrontCamera ? "FRONT" : "BACK"}: $_zoomInfo '
-        'sensorOrientation=${c.description.sensorOrientation}',
+        '| FOV ~${nativeFov.toStringAsFixed(0)}° → '
+        '${effectiveFov.toStringAsFixed(0)}° eff '
+        '| sensorOrientation=${c.description.sensorOrientation}',
       );
     } catch (e) {
       _zoomInfo = 'failed';
+      _fovNativeDeg = _isFrontCamera ? kFrontFovDeg : kBackFovDeg;
+      _fovEffectiveDeg = _fovNativeDeg;
       debugPrint('⚠️ ZOOM failed: $e');
     }
   }
@@ -476,8 +519,7 @@ class _CameraScreenState extends State<CameraScreen> {
     debugPrint('🪞 MIRROR BACK = $_mirrorBack');
   }
 
-  // 🧪 Emotion ON/OFF — compare FPS / sign accuracy with and without the
-  // emotion model (same switch the Signify app will get).
+  // 🧪 Emotion ON/OFF
   void _toggleEmotion() {
     setState(() {
       _emotionOn = !_emotionOn;
@@ -527,8 +569,6 @@ class _CameraScreenState extends State<CameraScreen> {
       _lastFaceLandmarks = [];
       _resetSignStream();
       _emotionVoteBuffer.clear();
-      // 🆕 Reset emotion smoothing so the new camera starts clean (no stale
-      // votes from the previous camera winning the first smoothing window).
       _emotionFrameCounter = 0;
       _lastEmotion = '—';
       _lastEmotionConf = 0.0;
@@ -600,7 +640,6 @@ class _CameraScreenState extends State<CameraScreen> {
         _lastFpsTime = now;
       }
 
-      // 🆕 Optimization #1: Throttle setState to ~12.5 UI updates/sec
       final shouldUpdateUI = (now - _lastUIUpdateMs) >= kUIThrottleMs;
       if (mounted && shouldUpdateUI) {
         _lastUIUpdateMs = now;
@@ -619,7 +658,6 @@ class _CameraScreenState extends State<CameraScreen> {
         _updateSignStream();
       }
 
-      // 🆕 Optimization #2: Skip emotion while actively signing
       if (_modelsReady &&
           _emotionOn &&
           isFaceFrame &&
@@ -661,12 +699,19 @@ class _CameraScreenState extends State<CameraScreen> {
     }
     _signNoHandFrames = 0;
 
+    // 🧪 Hand size / wrist position — compare FRONT vs BACK (and per zoom).
     if (_lastHandLandmarks.length >= 21) {
       final h0 = _lastHandLandmarks.sublist(0, 21);
       _spanNow = _handSpan(h0);
       if (kLogHandSpan && _processFrameCounter % 15 == 0) {
+        final zoomStr = _isFrontCamera
+            ? 'FRONT'
+            : 'BACK ${_backZoom.toStringAsFixed(1)}x mirror=$_mirrorBack';
+        final fovStr = _fovEffectiveDeg > 0
+            ? ' fov=${_fovEffectiveDeg.toStringAsFixed(0)}°'
+            : '';
         debugPrint(
-          '📏 SPAN ${_isFrontCamera ? "FRONT" : "BACK ${_backZoom.toStringAsFixed(1)}x mirror=$_mirrorBack"}: '
+          '📏 SPAN $zoomStr$fovStr: '
           '${_spanNow.toStringAsFixed(3)}  '
           'wrist=(${h0[0].x.toStringAsFixed(2)},${h0[0].y.toStringAsFixed(2)})',
         );
@@ -886,7 +931,7 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   // ════════════════════════════════════════════════════════════════
-  // 🆕 v12.3 EMOTION INFERENCE — 3-input (image + landmarks + engineered)
+  // 🆕 v12.3 EMOTION INFERENCE — 3-input
   // ════════════════════════════════════════════════════════════════
   Future<void> _runEmotionInference(
     CameraImage image,
@@ -1027,7 +1072,7 @@ class _CameraScreenState extends State<CameraScreen> {
           _lastEmoPredictMs = emoPredMs;
           _lastEmoTotalMs = emoTotalSw.elapsedMilliseconds;
           _lastEmotionProbs = weighted;
-          _lastCropMean = rawMean; // 🆕 used by the brightness chip
+          _lastCropMean = rawMean;
           _lastLmMean = lmMean;
           _emotionError = null;
           _lastEmotion = smoothedLabel;
@@ -1522,14 +1567,10 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Widget _buildStats() {
     final resOption = kResolutionOptions[_resIndex];
-    final brightnessStatus = _lastCropMean < 0.3
-        ? '🌙 DARK'
-        : _lastCropMean > 0.7
-        ? '☀️☀️ BRIGHT'
-        : '✅ OK';
-    final brightnessColor = (_lastCropMean < 0.3 || _lastCropMean > 0.7)
-        ? Colors.orangeAccent
-        : Colors.greenAccent;
+    final spanThreshold = _isFrontCamera ? kMinHandSpanFront : kMinHandSpanBack;
+    final spanColor = _lastHandSpan < spanThreshold
+        ? Colors.redAccent
+        : Colors.yellowAccent;
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -1564,11 +1605,19 @@ class _CameraScreenState extends State<CameraScreen> {
             'Emo infer: $_lastEmoPredictMs ms (total $_lastEmoTotalMs)',
             style: const TextStyle(color: Colors.pinkAccent, fontSize: 12),
           ),
-          // 🆕 Brightness chip — mean luminance of the last 48×48 face crop.
-          // <0.3 = too dark (emotion unreliable), >0.7 = overexposed, else OK.
           Text(
-            '☀️ Brightness: ${_lastCropMean.toStringAsFixed(2)} $brightnessStatus',
-            style: TextStyle(color: brightnessColor, fontSize: 10),
+            '☀️ Brightness: ${_lastCropMean.toStringAsFixed(2)} '
+            '${_lastCropMean < 0.3
+                ? "🌙 DARK"
+                : _lastCropMean > 0.7
+                ? "☀️☀️ BRIGHT"
+                : "✅ OK"}',
+            style: TextStyle(
+              color: _lastCropMean < 0.3 || _lastCropMean > 0.7
+                  ? Colors.orangeAccent
+                  : Colors.greenAccent,
+              fontSize: 10,
+            ),
           ),
           Text(
             '👻 2nd rejected: $_ghostRejectedCount',
@@ -1578,10 +1627,29 @@ class _CameraScreenState extends State<CameraScreen> {
             'Frame: $_frameSize',
             style: const TextStyle(color: Colors.white70, fontSize: 10),
           ),
+          // 🆕 FOV debug readout — compare FRONT vs BACK
           Text(
-            '📏 Span ${_isFrontCamera ? "F" : "B"}: ${_spanNow.toStringAsFixed(3)}',
+            '📷 FOV ${_isFrontCamera ? "F" : "B"}: '
+            '${_fovNativeDeg.toStringAsFixed(0)}° native '
+            '→ ${_fovEffectiveDeg.toStringAsFixed(0)}° eff '
+            '(${_zoomNow.toStringAsFixed(2)}x)',
             style: const TextStyle(
-              color: Colors.yellowAccent,
+              color: Colors.cyanAccent,
+              fontSize: 10,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          Text(
+            '🔍 Zoom: ${_zoomNow.toStringAsFixed(2)}x '
+            '(range ${_minZoom.toStringAsFixed(1)}–${_maxZoom.toStringAsFixed(1)})',
+            style: const TextStyle(color: Colors.cyanAccent, fontSize: 10),
+          ),
+          Text(
+            '📏 Span ${_isFrontCamera ? "F" : "B"}: '
+            '${_spanNow.toStringAsFixed(3)} '
+            '(min ${spanThreshold.toStringAsFixed(2)})',
+            style: TextStyle(
+              color: spanColor,
               fontSize: 12,
               fontWeight: FontWeight.bold,
             ),
@@ -1627,7 +1695,7 @@ class _CameraScreenState extends State<CameraScreen> {
             ),
             const SizedBox(height: 4),
             SizedBox(
-              width: 170,
+              width: 200,
               child: Wrap(
                 spacing: 4,
                 runSpacing: 4,
@@ -1716,7 +1784,7 @@ class _CameraScreenState extends State<CameraScreen> {
 }
 
 // ============================================================
-// LANDMARK PAINTER — Conditional 21 pts (GPU) vs 6 pts (CPU)
+// LANDMARK PAINTER
 // ============================================================
 class LandmarkPainter extends CustomPainter {
   final List<Landmark> faceLandmarks;

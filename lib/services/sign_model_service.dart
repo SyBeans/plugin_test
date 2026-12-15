@@ -4,7 +4,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
 // CPU threads for the sign model (validated in plugin_test).
-const int kSignCpuThreads = 4;
+const int kSignCpuThreads = 2;
 
 // v6 sign models (small GRU + hand-shape normalisation) only partly fit the GPU delegate
 // (about 168 of 1123 ops in 3 pieces), so CPU is usually faster and more exact.
