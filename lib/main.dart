@@ -44,53 +44,35 @@ const bool kDebugSignOrientation = false;
 const String kRestClassName = "REST";
 
 const double kEmotionMinConfidence = 0.40;
-// 🆕 v12.3: kEmotionClassWeights REMOVED — no post-softmax re-weighting anymore.
-// Class weights {1.0, 1.45, 1.05, 1.0} were applied at training time only.
 const int kEmotionSmoothingLen = 8;
 const int kDefaultResolutionIndex = 0;
 
 // 🖐️ Hand dots on screen: FPS < kFullHandMinFps -> 6 points (wrist + fingertips),
-// FPS >= kFullHandMinFps -> all 21 points. (_fps is refreshed once per second.)
+// FPS >= kFullHandMinFps -> all 21 points.
 const double kFullHandMinFps = 20.0;
 
 // 🆕 FPS optimizations
-const int kUIThrottleMs = 80; // max ~12.5 UI updates/sec
-const int kSignSkipEmotionBufferThreshold =
-    4; // skip emotion when buffer >= this
+const int kUIThrottleMs = 80;
+const int kSignSkipEmotionBufferThreshold = 4;
 
-// 🧪 TEST SWITCHES — BASELINE = kInlineFaceCrop false, kRepaintBoundary false,
-// kGhostFilter false, kHandDetectionConfidence 0.3 (and kSignCpuThreads 0 in
-// sign_model_service.dart). Flip ONE at a time, then stop + run again.
-const bool kInlineFaceCrop = true; // crop on main isolate instead of compute()
-const bool kRepaintBoundary = true; // isolate landmark painting
-const bool kGhostFilter = true; // stricter 2nd-hand checks + confirmation
-const double kHandDetectionConfidence = 0.45; // was 0.3
-const double kGhostMinSpan = 0.03; // min wrist→middle-MCP distance
-const double kGhostMinRatio = 0.5; // 2nd hand size vs 1st hand size
+// 🧪 TEST SWITCHES
+const bool kInlineFaceCrop = true;
+const bool kRepaintBoundary = true;
+const bool kGhostFilter = true;
+const double kHandDetectionConfidence = 0.45;
+const double kGhostMinSpan = 0.03;
+const double kGhostMinRatio = 0.5;
 const double kGhostMaxRatio = 2.0;
-const int kGhostConfirmFrames = 3; // callbacks in a row to confirm / drop
+const int kGhostConfirmFrames = 3;
 
-// 🧪 BACK-CAMERA TESTS ─────────────────────────────────────────────────────
-// Back-camera hand mapping. TESTED on device: the mirrored mapping
-// (lx = lm.y) breaks back-camera signs; the unmirrored one (lx = 1 - lm.y) is
-// the correct one. Keep false. The "MIRROR" chip can still flip it live for
-// comparison (back camera only).
+// 🧪 BACK-CAMERA TESTS
 const bool kMirrorBackCameraHands = false;
-
-// Back camera is wide-angle: the signer looks small compared with the webcam
-// training data. Zoom in so hand size / position resemble the training framing.
-// Change live with the Z chips (back camera only).
-const double kBackCamZoom = 1.0; // tested: back cam works at 1.0x and up
+const double kBackCamZoom = 1.0;
 const List<double> kBackCamZoomSteps = [1.0, 1.5, 1.8, 2.2, 2.6, 3.0];
 
-// Log hand span + wrist position every ~15 hand frames so FRONT and BACK
-// can be compared in the console. Set false when done testing.
 const bool kLogHandSpan = true;
 
 /// 🆕 Display label: underscores → spaces for the 36 new custom signs.
-/// The model outputs the raw label (e.g. "ALRIGHT_NO_PROBLEM"), but the UI
-/// should show "ALRIGHT NO PROBLEM". This does NOT change the label used
-/// for matching, voting, or REST detection — only what's drawn.
 String _displayLabel(String raw) => raw.replaceAll('_', ' ');
 
 class Landmark {
@@ -200,8 +182,7 @@ class _CameraScreenState extends State<CameraScreen> {
   FrameResult? _lastResult;
   int _frameCount = 0;
   double _fps = 0;
-  bool get _showFullHandPts =>
-      _fps >= kFullHandMinFps; // <20 FPS: 6 pts, else 21
+  bool get _showFullHandPts => _fps >= kFullHandMinFps;
   int _lastFpsTime = DateTime.now().millisecondsSinceEpoch;
   int _framesSinceFps = 0;
   List<Landmark> _lastHandLandmarks = [];
@@ -220,8 +201,8 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _secondHandActive = false;
   int _ghostRejectedCount = 0;
   int _lastSignMs = 0;
-  int _lastEmoPredictMs = 0; // 🧪 emotion model only (TFLite invoke)
-  int _lastEmoTotalMs = 0; // 🧪 emotion: face crop + features + model
+  int _lastEmoPredictMs = 0;
+  int _lastEmoTotalMs = 0;
 
   // 🆕 Debug strip expand/collapse
   bool _debugExpanded = false;
@@ -243,15 +224,8 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _mirrorBack = kMirrorBackCameraHands;
   String _zoomInfo = '—';
 
-  // 🧪 Tap-to-focus (tap = focus + exposure at that point, long-press = lock / unlock)
-  final GlobalKey _stackKey = GlobalKey();
-  Offset? _focusRing; // where the ring is drawn (Stack coordinates)
-  int _focusRingStamp = 0;
-  bool _focusLocked = false;
-  String _focusStatus = 'auto';
-  int _focusSeq = 0; // newer tap / unlock cancels an older pending lock
-  double _spanNow =
-      0.0; // wrist→middle-MCP distance of hand 0 (portrait coords)
+  // 🆕 Span readout (kept for the stats panel)
+  double _spanNow = 0.0;
 
   final SignModelService _signService = SignModelService();
   final EmotionModelService _emotionService = EmotionModelService();
@@ -280,11 +254,10 @@ class _CameraScreenState extends State<CameraScreen> {
   String _lastEmotion = '—';
   double _lastEmotionConf = 0.0;
   String? _emotionError;
-  double _lastCropMean = 0.0;
+  double _lastCropMean = 0.0; // 🆕 brightness from last face crop (0..1)
   double _lastLmMean = 0.0;
   bool _emotionInFlight = false;
-  bool _emotionOn =
-      true; // 🧪 button: OFF = no face detector + no emotion model
+  bool _emotionOn = true;
   final List<String> _emotionVoteBuffer = [];
 
   int _cropRotation = 0;
@@ -298,7 +271,6 @@ class _CameraScreenState extends State<CameraScreen> {
   int get _effectiveEmotionSkip =>
       _resIndex == 0 ? 5 : (_resIndex == 1 ? 6 : 8);
 
-  // 🆕 Skip emotion when actively signing
   bool get _isActivelySigning =>
       _signActive || _signBuffer.length >= kSignSkipEmotionBufferThreshold;
 
@@ -314,7 +286,6 @@ class _CameraScreenState extends State<CameraScreen> {
     _initializeCamera();
   }
 
-  // Distance from wrist (0) to middle-finger base (9) — a rough hand size.
   double _handSpan(List<dynamic> lm) {
     final double dx = lm[0].x - lm[9].x;
     final double dy = lm[0].y - lm[9].y;
@@ -373,9 +344,6 @@ class _CameraScreenState extends State<CameraScreen> {
 
     // 🧪 Back camera: zoom in to match the webcam training framing.
     await _applyBackZoom();
-    _focusLocked = false;
-    _focusStatus = 'auto';
-    _focusRing = null;
 
     final pv = _controller!.value.previewSize;
     final previewStr = pv == null
@@ -405,7 +373,7 @@ class _CameraScreenState extends State<CameraScreen> {
           final double dist = math.sqrt(dx * dx + dy * dy);
 
           if (!kGhostFilter) {
-            addSecond = dist > 0.12; // old behaviour
+            addSecond = dist > 0.12;
           } else {
             final double s0 = _handSpan(h0);
             final double s1 = _handSpan(h1);
@@ -428,8 +396,6 @@ class _CameraScreenState extends State<CameraScreen> {
             if (_secondHandActive && _secondMissStreak >= kGhostConfirmFrames) {
               _secondHandActive = false;
             }
-            // Once confirmed, only the basic distance check is needed, so a
-            // real second hand does not flicker out for one odd frame.
             addSecond = _secondHandActive && dist > 0.12;
           }
           if (!addSecond) _ghostRejectedCount++;
@@ -474,7 +440,6 @@ class _CameraScreenState extends State<CameraScreen> {
     _controller!.startImageStream(_processCameraImage);
   }
 
-  // 🧪 Zoom only the back camera; front stays 1.0x (it already works).
   Future<void> _applyBackZoom() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
@@ -498,7 +463,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _setBackZoom(double z) async {
     _backZoom = z;
-    _resetSignStream(); // hand scale changes abruptly with zoom
+    _resetSignStream();
     await _applyBackZoom();
     if (mounted) setState(() {});
   }
@@ -509,42 +474,6 @@ class _CameraScreenState extends State<CameraScreen> {
       _resetSignStream();
     });
     debugPrint('🪞 MIRROR BACK = $_mirrorBack');
-  }
-
-  // ── Tap-to-focus ──────────────────────────────────────────────────────────────
-  // norm = (0..1, 0..1) inside the camera preview as displayed (portrait).
-  void _showFocusRing(Offset globalPos) {
-    final box = _stackKey.currentContext?.findRenderObject() as RenderBox?;
-    if (box == null) return;
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    setState(() {
-      _focusRing = box.globalToLocal(globalPos);
-      _focusRingStamp = stamp;
-    });
-    Future.delayed(const Duration(milliseconds: 1500), () {
-      if (mounted && _focusRingStamp == stamp && !_focusLocked)
-        setState(() => _focusRing = null);
-    });
-  }
-
-  Future<void> _resetFocus() async {
-    final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
-    _focusSeq++; // cancel any lock that is still waiting
-    try {
-      await c.setFocusMode(FocusMode.auto);
-      await c.setExposureMode(ExposureMode.auto);
-      await c.setFocusPoint(null);
-      await c.setExposurePoint(null);
-      if (mounted)
-        setState(() {
-          _focusLocked = false;
-          _focusStatus = 'auto';
-          _focusRing = null;
-        });
-    } catch (e) {
-      debugPrint('⚠️ FOCUS reset failed: $e');
-    }
   }
 
   // 🧪 Emotion ON/OFF — compare FPS / sign accuracy with and without the
@@ -561,56 +490,13 @@ class _CameraScreenState extends State<CameraScreen> {
       _lastEmoPredictMs = 0;
       _lastEmoTotalMs = 0;
       _emotionError = null;
-      // restart the FPS average so ON and OFF are not mixed together
+      _lastCropMean = 0.0;
       _fps = 0;
       _framesSinceFps = 0;
       _lastFpsTime = DateTime.now().millisecondsSinceEpoch;
     });
-    // hand frames now arrive at a different rate -> start the sign buffer clean
     _resetSignStream();
     debugPrint('😊 EMOTION ${_emotionOn ? "ON" : "OFF"}');
-  }
-
-  // 🎯 ONE TAP = focus on that person AND lock it (no holding needed).
-  // Tap another person = re-focus + lock on them. Hold = unlock (back to auto).
-  Future<void> _tapFocus(Offset norm, Offset globalPos) async {
-    final c = _controller;
-    if (c == null || !c.value.isInitialized || _isSwitching) return;
-    final seq = ++_focusSeq;
-    _showFocusRing(globalPos);
-    try {
-      await c.setFocusMode(FocusMode.auto);
-      await c.setExposureMode(ExposureMode.auto);
-      await c.setFocusPoint(norm);
-      await c.setExposurePoint(norm);
-      if (mounted)
-        setState(() {
-          _focusLocked = false;
-          _focusStatus = 'focusing…';
-        });
-      // let the autofocus finish on that person, then freeze it
-      await Future.delayed(const Duration(milliseconds: 900));
-      if (!mounted || seq != _focusSeq)
-        return; // a newer tap / unlock took over
-      await c.setFocusMode(FocusMode.locked);
-      await c.setExposureMode(ExposureMode.locked);
-      debugPrint(
-        '🎯 FOCUS LOCKED at '
-        '(${norm.dx.toStringAsFixed(2)}, ${norm.dy.toStringAsFixed(2)})',
-      );
-      if (mounted && seq == _focusSeq)
-        setState(() {
-          _focusLocked = true;
-          _focusStatus = 'locked';
-        });
-    } catch (e) {
-      debugPrint('⚠️ FOCUS not supported on this camera: $e');
-      if (mounted && seq == _focusSeq)
-        setState(() {
-          _focusLocked = false;
-          _focusStatus = 'not supported';
-        });
-    }
   }
 
   Future<void> _cycleResolution() async {
@@ -641,6 +527,15 @@ class _CameraScreenState extends State<CameraScreen> {
       _lastFaceLandmarks = [];
       _resetSignStream();
       _emotionVoteBuffer.clear();
+      // 🆕 Reset emotion smoothing so the new camera starts clean (no stale
+      // votes from the previous camera winning the first smoothing window).
+      _emotionFrameCounter = 0;
+      _lastEmotion = '—';
+      _lastEmotionConf = 0.0;
+      _lastEmotionProbs = [0, 0, 0, 0];
+      _lastCropMean = 0.0;
+      _lastLmMean = 0.0;
+      _emotionError = null;
     });
     try {
       await _controller?.stopImageStream();
@@ -662,8 +557,6 @@ class _CameraScreenState extends State<CameraScreen> {
     _processFrameCounter++;
 
     try {
-      // Emotion ON : hand / face frames alternate (like the app).
-      // Emotion OFF: every frame is a hand frame, face detector + emotion model idle.
       final bool isHandFrame = !_emotionOn || (_processFrameCounter % 2 == 0);
       final bool isFaceFrame = _emotionOn && (_processFrameCounter % 2 == 1);
 
@@ -768,7 +661,6 @@ class _CameraScreenState extends State<CameraScreen> {
     }
     _signNoHandFrames = 0;
 
-    // 🧪 Hand size / wrist position — compare FRONT vs BACK (and per zoom).
     if (_lastHandLandmarks.length >= 21) {
       final h0 = _lastHandLandmarks.sublist(0, 21);
       _spanNow = _handSpan(h0);
@@ -792,11 +684,9 @@ class _CameraScreenState extends State<CameraScreen> {
           lx = 1.0 - lm.y;
           ly = 1.0 - lm.x;
         } else if (_mirrorBack) {
-          // back camera MIRRORED (tested: breaks signs — comparison only)
           lx = lm.y;
           ly = lm.x;
         } else {
-          // back camera UNMIRRORED (tested: correct mapping)
           lx = 1.0 - lm.y;
           ly = lm.x;
         }
@@ -864,11 +754,6 @@ class _CameraScreenState extends State<CameraScreen> {
     final int tMax = _signBuffer.last.key;
     if (tMax <= tMin) return;
 
-    // 🆕 Linear interpolation in time (was nearest-frame). At ~12 fps a sign has
-    // few real frames, and nearest-frame repeats them, which makes the motion
-    // features step-like. Interpolating gives the smooth motion the model trained on.
-    // A hand slot that is missing (all zeros) in either neighbour frame is NOT
-    // blended (that would drag landmarks toward 0); the nearer frame is used.
     bool slotEmpty(List<double> f, int h) {
       for (int k = h * 63; k < h * 63 + 63; k++) {
         if (f[k] != 0.0) return false;
@@ -1010,11 +895,6 @@ class _CameraScreenState extends State<CameraScreen> {
     String? localError;
     final emoTotalSw = Stopwatch()..start();
     try {
-      // 🆕 ASPECT FIX (same as Signify app): the sensor frame is W x H
-      // (landscape), so after rotating upright the image is H wide x W tall and
-      // y is measured in a different unit than x. Training faces came from
-      // SQUARE images, so put x and y on one scale: multiply upright y by W/H.
-      // Crop box, landmarks and engineered features all use this space.
       final double aspect = image.width / image.height;
 
       final preview = <Landmark>[];
@@ -1037,8 +917,6 @@ class _CameraScreenState extends State<CameraScreen> {
 
       final double x0 = (cx - size * 0.50).clamp(0.0, 1.0);
       final double x1 = (cx + size * 0.50).clamp(0.0, 1.0);
-      // isotropic y spans 0..aspect; the crop function expects the frame's own
-      // normalised y (0..1), so divide back by aspect.
       final double y0 = (cy - size * 0.65).clamp(0.0, aspect) / aspect;
       final double y1 = (cy + size * 0.35).clamp(0.0, aspect) / aspect;
 
@@ -1099,10 +977,8 @@ class _CameraScreenState extends State<CameraScreen> {
       }
       final lmMean = lmSum / lmVec.length;
 
-      // 🆕 v12.3: compute 26 engineered features (Dart port of Python precompute)
       final engineered = engineeredFeatures(lmVec);
 
-      // 🆕 v12.3: 3-input predict
       final emoPredSw = Stopwatch()..start();
       final result = _emotionService.predict(crop, lmVec, engineered);
       final emoPredMs = emoPredSw.elapsedMilliseconds;
@@ -1110,9 +986,6 @@ class _CameraScreenState extends State<CameraScreen> {
         localError = 'predict → null';
       } else {
         final (_, _, rawProbs) = result;
-
-        // 🆕 v12.3: raw softmax — no post-softmax re-weighting.
-        // Class weights {1.0, 1.45, 1.05, 1.0} were applied at TRAIN time only.
         final weighted = rawProbs;
 
         int frameIdx = 0;
@@ -1149,12 +1022,12 @@ class _CameraScreenState extends State<CameraScreen> {
           if (smoothedIdx >= 0) smoothedConf = weighted[smoothedIdx];
         }
 
-        if (!mounted || !_emotionOn) return; // switched OFF while this ran
+        if (!mounted || !_emotionOn) return;
         setState(() {
           _lastEmoPredictMs = emoPredMs;
           _lastEmoTotalMs = emoTotalSw.elapsedMilliseconds;
           _lastEmotionProbs = weighted;
-          _lastCropMean = rawMean;
+          _lastCropMean = rawMean; // 🆕 used by the brightness chip
           _lastLmMean = lmMean;
           _emotionError = null;
           _lastEmotion = smoothedLabel;
@@ -1221,7 +1094,6 @@ class _CameraScreenState extends State<CameraScreen> {
         ],
       ),
       body: Stack(
-        key: _stackKey,
         children: [
           Positioned.fill(
             child: ClipRect(
@@ -1231,21 +1103,7 @@ class _CameraScreenState extends State<CameraScreen> {
                 child: SizedBox(
                   width: ctrl.value.previewSize!.height,
                   height: ctrl.value.previewSize!.width,
-                  // 🎯 tap = focus + lock on that person; long-press = unlock
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: (d) => _tapFocus(
-                      Offset(
-                        (d.localPosition.dx / ctrl.value.previewSize!.height)
-                            .clamp(0.0, 1.0),
-                        (d.localPosition.dy / ctrl.value.previewSize!.width)
-                            .clamp(0.0, 1.0),
-                      ),
-                      d.globalPosition,
-                    ),
-                    onLongPressStart: (d) => _resetFocus(),
-                    child: CameraPreview(ctrl),
-                  ),
+                  child: CameraPreview(ctrl),
                 ),
               ),
             ),
@@ -1253,7 +1111,6 @@ class _CameraScreenState extends State<CameraScreen> {
           if (_showOverlay && _lastResult != null)
             Positioned.fill(
               child: IgnorePointer(
-                // let taps reach the preview underneath
                 child: _maybeBoundary(
                   CustomPaint(
                     painter: LandmarkPainter(
@@ -1265,26 +1122,6 @@ class _CameraScreenState extends State<CameraScreen> {
                       sensorOrientation: _currentCamera.sensorOrientation,
                       showFullHand: _showFullHandPts,
                       faceIsGreen: _emotionUsesGpu,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          if (_focusRing != null)
-            Positioned(
-              left: _focusRing!.dx - 30,
-              top: _focusRing!.dy - 30,
-              child: IgnorePointer(
-                child: Container(
-                  width: 60,
-                  height: 60,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: _focusLocked
-                          ? Colors.orangeAccent
-                          : Colors.yellowAccent,
-                      width: 2.5,
                     ),
                   ),
                 ),
@@ -1349,7 +1186,6 @@ class _CameraScreenState extends State<CameraScreen> {
     );
   }
 
-  // 🆕 Debug strip — COLLAPSIBLE. Tap the small pill to expand/collapse.
   Widget _buildDebugStrip() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
@@ -1660,7 +1496,6 @@ class _CameraScreenState extends State<CameraScreen> {
     );
   }
 
-  // 🧪 Small tappable pill used for the zoom / mirror test controls.
   Widget _testChip(String label, bool selected, VoidCallback? onTap) {
     return InkWell(
       onTap: onTap,
@@ -1687,6 +1522,14 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Widget _buildStats() {
     final resOption = kResolutionOptions[_resIndex];
+    final brightnessStatus = _lastCropMean < 0.3
+        ? '🌙 DARK'
+        : _lastCropMean > 0.7
+        ? '☀️☀️ BRIGHT'
+        : '✅ OK';
+    final brightnessColor = (_lastCropMean < 0.3 || _lastCropMean > 0.7)
+        ? Colors.orangeAccent
+        : Colors.greenAccent;
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -1721,14 +1564,11 @@ class _CameraScreenState extends State<CameraScreen> {
             'Emo infer: $_lastEmoPredictMs ms (total $_lastEmoTotalMs)',
             style: const TextStyle(color: Colors.pinkAccent, fontSize: 12),
           ),
+          // 🆕 Brightness chip — mean luminance of the last 48×48 face crop.
+          // <0.3 = too dark (emotion unreliable), >0.7 = overexposed, else OK.
           Text(
-            '🎯 Focus: $_focusStatus  (tap = focus + lock, hold = unlock)',
-            style: TextStyle(
-              color: _focusStatus == 'not supported'
-                  ? Colors.redAccent
-                  : Colors.white70,
-              fontSize: 10,
-            ),
+            '☀️ Brightness: ${_lastCropMean.toStringAsFixed(2)} $brightnessStatus',
+            style: TextStyle(color: brightnessColor, fontSize: 10),
           ),
           Text(
             '👻 2nd rejected: $_ghostRejectedCount',
@@ -1738,7 +1578,6 @@ class _CameraScreenState extends State<CameraScreen> {
             'Frame: $_frameSize',
             style: const TextStyle(color: Colors.white70, fontSize: 10),
           ),
-          // 🧪 Hand size readout — compare FRONT vs BACK / each zoom.
           Text(
             '📏 Span ${_isFrontCamera ? "F" : "B"}: ${_spanNow.toStringAsFixed(3)}',
             style: const TextStyle(
@@ -1775,13 +1614,11 @@ class _CameraScreenState extends State<CameraScreen> {
             ),
           ),
           const SizedBox(height: 8),
-          // 😊 EMOTION ON / OFF (works on front and back camera)
           _testChip(
             _emotionOn ? '😊 EMOTION: ON' : '🚫 EMOTION: OFF',
             _emotionOn,
             _toggleEmotion,
           ),
-          // 🧪 BACK-CAMERA TEST CONTROLS (zoom + mirror)
           if (!_isFrontCamera) ...[
             const SizedBox(height: 8),
             Text(
