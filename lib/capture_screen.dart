@@ -64,6 +64,9 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double _lastHandSpan = 0.0;
   bool _handTooSmall = false;
 
+  // 🆕 Actual size of the visible camera preview box (set by LayoutBuilder)
+  Size _cameraBoxSize = Size.zero;
+
   // ── Ghost filter ──
   int _secondOkStreak = 0;
   int _secondMissStreak = 0;
@@ -206,17 +209,71 @@ class _CaptureScreenState extends State<CaptureScreen> {
     _controller!.startImageStream(_processImage);
   }
 
+  /// 🆕 Visible normalized rect of the sensor frame after BoxFit.cover crop.
+  Rect _visibleNormRect() {
+    final pv = _controller?.value.previewSize;
+    if (pv == null) return const Rect.fromLTRB(0, 0, 1, 1);
+
+    // The preview child is SizedBox(width: pv.height, height: pv.width).
+    final childW = pv.height; // portrait width after rotation
+    final childH = pv.width; // portrait height after rotation
+
+    final bw = _cameraBoxSize.width;
+    final bh = _cameraBoxSize.height;
+    if (bw <= 0 || bh <= 0) return const Rect.fromLTRB(0, 0, 1, 1);
+
+    final scale = math.max(bw / childW, bh / childH);
+    final visW = (bw / (scale * childW)).clamp(0.0, 1.0);
+    final visH = (bh / (scale * childH)).clamp(0.0, 1.0);
+
+    final x0 = (1 - visW) / 2;
+    final y0 = (1 - visH) / 2;
+    return Rect.fromLTRB(x0, y0, 1 - x0, 1 - y0);
+  }
+
+  /// 🆕 Hand centroid in the same oriented normalized coords used by the
+  /// model/painter (front: 1-y, 1-x ; back: 1-y, x).
+  Offset _orientedCentroid(List<dynamic> lm) {
+    double sx = 0, sy = 0;
+    for (final p in lm) {
+      sx += p.x as double;
+      sy += p.y as double;
+    }
+    sx /= lm.length;
+    sy /= lm.length;
+
+    if (_isFrontCamera) {
+      return Offset(1.0 - sy, 1.0 - sx);
+    } else {
+      return Offset(1.0 - sy, sx);
+    }
+  }
+
+  /// 🆕 True only if the hand's centroid is inside the visible preview.
+  bool _handIsInVisibleArea(List<dynamic> landmarks) {
+    final rect = _visibleNormRect().inflate(0.02); // small edge tolerance
+    final c = _orientedCentroid(landmarks);
+    return rect.contains(c);
+  }
+
   void _onHands(List<Hand> hands) {
+    // 🆕 Only accept hands that are inside the VISIBLE preview area.
+    // BoxFit.cover crops part of the sensor frame; hands in the hidden part
+    // must not feed the sign buffer / auto-arm.
+    final visibleHands = hands
+        .where((h) => _handIsInVisibleArea(h.landmarks))
+        .toList();
+
     final lms = <LandmarkPoint>[];
-    if (hands.isNotEmpty) {
-      final h0 = hands[0].landmarks;
+    if (visibleHands.isNotEmpty) {
+      final h0 = visibleHands[0].landmarks;
       for (final lm in h0) {
         lms.add(LandmarkPoint(lm.x, lm.y, lm.z));
       }
 
       bool addSecond = false;
-      if (hands.length > 1) {
-        final h1 = hands[1].landmarks;
+      if (visibleHands.length > 1) {
+        final h1 = visibleHands[1].landmarks;
         final double dx = h0[0].x - h1[0].x;
         final double dy = h0[0].y - h1[0].y;
         final double dist = math.sqrt(dx * dx + dy * dy);
@@ -250,7 +307,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
         }
       }
       if (addSecond) {
-        for (final lm in hands[1].landmarks) {
+        for (final lm in visibleHands[1].landmarks) {
           lms.add(LandmarkPoint(lm.x, lm.y, lm.z));
         }
       }
@@ -905,125 +962,132 @@ class _CaptureScreenState extends State<CaptureScreen> {
                 // ── Camera preview ──
                 Expanded(
                   flex: 5,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      ClipRect(
-                        child: FittedBox(
-                          fit: BoxFit.cover,
-                          child: SizedBox(
-                            width: ctrl.value.previewSize!.height,
-                            height: ctrl.value.previewSize!.width,
-                            child: CameraPreview(ctrl),
-                          ),
-                        ),
-                      ),
-                      if (_handLandmarks.isNotEmpty)
-                        IgnorePointer(
-                          child: CustomPaint(
-                            painter: _HandPainter(
-                              handLandmarks: _handLandmarks,
-                              previewSize: ctrl.value.previewSize!,
-                              isFrontCamera: _isFrontCamera,
-                              showFullHand: _showFullHandPts,
+                  // 🆕 LayoutBuilder captures the visible preview box size
+                  // so _visibleNormRect() can compute the BoxFit.cover crop.
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      _cameraBoxSize = constraints.biggest;
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ClipRect(
+                            child: FittedBox(
+                              fit: BoxFit.cover,
+                              child: SizedBox(
+                                width: ctrl.value.previewSize!.height,
+                                height: ctrl.value.previewSize!.width,
+                                child: CameraPreview(ctrl),
+                              ),
                             ),
                           ),
-                        ),
-                      if (_handTooSmall && _lastHandSpan > 0)
-                        Positioned(
-                          bottom: 10,
-                          left: 0,
-                          right: 0,
-                          child: Center(
+                          if (_handLandmarks.isNotEmpty)
+                            IgnorePointer(
+                              child: CustomPaint(
+                                painter: _HandPainter(
+                                  handLandmarks: _handLandmarks,
+                                  previewSize: ctrl.value.previewSize!,
+                                  isFrontCamera: _isFrontCamera,
+                                  showFullHand: _showFullHandPts,
+                                ),
+                              ),
+                            ),
+                          if (_handTooSmall && _lastHandSpan > 0)
+                            Positioned(
+                              bottom: 10,
+                              left: 0,
+                              right: 0,
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.orange.withOpacity(0.9),
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: const Text(
+                                    '✋ Move closer',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          // FPS + status
+                          Positioned(
+                            top: 8,
+                            left: 8,
                             child: Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 6,
+                                horizontal: 8,
+                                vertical: 4,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.orange.withOpacity(0.9),
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                              child: const Text(
-                                '✋ Move closer',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      // FPS + status
-                      Positioned(
-                        top: 8,
-                        left: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black54,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            '${_fps.toStringAsFixed(0)} fps · '
-                            '${_handLandmarks.length ~/ 21} hand(s)',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-                      // Countdown
-                      if (_countdownValue != null)
-                        Positioned.fill(
-                          child: Container(
-                            color: Colors.black54,
-                            child: Center(
-                              child: Text(
-                                '$_countdownValue',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 140,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      // Recording banner
-                      if (_capturingWindow)
-                        Positioned(
-                          top: 40,
-                          left: 0,
-                          right: 0,
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.red,
-                                borderRadius: BorderRadius.circular(18),
+                                color: Colors.black54,
+                                borderRadius: BorderRadius.circular(10),
                               ),
                               child: Text(
-                                '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
+                                '${_fps.toStringAsFixed(0)} fps · '
+                                '${_handLandmarks.length ~/ 21} hand(s)',
                                 style: const TextStyle(
                                   color: Colors.white,
+                                  fontSize: 11,
                                   fontWeight: FontWeight.bold,
-                                  fontSize: 14,
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
+                          // Countdown
+                          if (_countdownValue != null)
+                            Positioned.fill(
+                              child: Container(
+                                color: Colors.black54,
+                                child: Center(
+                                  child: Text(
+                                    '$_countdownValue',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 140,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          // Recording banner
+                          if (_capturingWindow)
+                            Positioned(
+                              top: 40,
+                              left: 0,
+                              right: 0,
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 18,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.red,
+                                    borderRadius: BorderRadius.circular(18),
+                                  ),
+                                  child: Text(
+                                    '🔴 REC ${_captureRemaining().toStringAsFixed(1)}s',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
                   ),
                 ),
                 // ── Record panel ──
