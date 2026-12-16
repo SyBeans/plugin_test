@@ -33,6 +33,7 @@ const double kMinHandSpanBack = 0.04;
 const int kRecordSeconds = 4;
 const int kCountdownSeconds = 3;
 const double kFullHandMinFps = 20.0;
+const int kMaxLabelLen = 30;
 
 String _displayLabel(String raw) => raw.replaceAll('_', ' ');
 
@@ -95,6 +96,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
   bool get _hasPending => _pendingSequence != null;
   String _savePathHint = 'Android/data/.../files/signify_capture/';
 
+  // 🆕 "Type a new label" — same rules as capture_custom_signs.py
+  bool _showNewLabelField = false;
+  final TextEditingController _newLabelController = TextEditingController();
+
   // ── Preview for modal ──
   String _previewModelLabel = '—';
   double _previewModelConf = 0.0;
@@ -119,6 +124,11 @@ class _CaptureScreenState extends State<CaptureScreen> {
       _isFrontCamera ? kMinHandSpanFront : kMinHandSpanBack;
 
   bool get _showFullHandPts => _fps >= kFullHandMinFps;
+
+  /// 🆕 Same normalization as capture_custom_signs.py:
+  /// upper-case + spaces → underscores.
+  String _normalizeNewLabel(String raw) =>
+      raw.trim().toUpperCase().replaceAll(RegExp(r'\s+'), '_');
 
   @override
   void initState() {
@@ -577,7 +587,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
     return base64Encode(Float32List.fromList(flat).buffer.asUint8List());
   }
 
-  /// 🆕 Returns a Future so undo can serialize with saves.
   Future<void> _enqueueWrite(Future<void> Function() fn) {
     _writeChain = _writeChain.then<void>((_) async {
       try {
@@ -598,8 +607,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
     return capDir;
   }
 
-  /// 🆕 File for a specific member+cam (captured at save time — immune to a
-  /// member-name change while the async write is still queued).
   Future<File> _getCaptureFileFor(String member, String cam) async {
     final safe = member.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final key = '${safe}_$cam';
@@ -661,8 +668,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
     _recordClipCounter = clipIndex;
     _recordCounts[label] = (_recordCounts[label] ?? 0) + 1;
 
-    // 🆕 capture member+cam synchronously so a mid-write member change
-    //    cannot route this clip to the wrong file.
     final memberAtSave = _memberName;
     final cam = _isFrontCamera ? 'front' : 'back';
 
@@ -701,7 +706,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '💾 #$clipIndex  $label  (${_recordCounts[label]} total)',
+            '💾 #$clipIndex  ${_displayLabel(label)}  '
+            '(${_recordCounts[label]} total)',
           ),
           duration: const Duration(milliseconds: 900),
         ),
@@ -709,8 +715,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
     }
   }
 
-  /// 🆕 Undo is now serialized in the same write chain as saves, so tapping
-  /// ACCEPT then immediately UNDO cannot race with the pending append.
   Future<void> _undoLastClip() async {
     String? removedLabel;
 
@@ -781,6 +785,38 @@ class _CaptureScreenState extends State<CaptureScreen> {
     setState(() => _recordLabel = labels[clamped]);
   }
 
+  /// 🆕 Apply the typed label — auto uppercase, spaces → underscores.
+  void _applyNewLabel() {
+    final normalized = _normalizeNewLabel(_newLabelController.text);
+    if (normalized.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Type a label name first'),
+            duration: Duration(milliseconds: 1200),
+          ),
+        );
+      }
+      return;
+    }
+    if (normalized.length > kMaxLabelLen) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Label too long — max $kMaxLabelLen chars'),
+            duration: Duration(milliseconds: 1200),
+          ),
+        );
+      }
+      return;
+    }
+    setState(() {
+      _recordLabel = normalized;
+      _showNewLabelField = false;
+      _newLabelController.clear();
+    });
+  }
+
   Future<void> _switchCamera() async {
     if (_isSwitching || _cameras.length < 2 || _hasPending) return;
     setState(() {
@@ -797,8 +833,6 @@ class _CaptureScreenState extends State<CaptureScreen> {
     await _startCamera();
   }
 
-  /// 🆕 Fully release camera + MediaPipe before the screen pops, so DEBUG
-  /// gets a clean native camera session when it re-initializes.
   Future<void> _releaseCamera() async {
     _countdownTimer?.cancel();
     _captureWindowTimer?.cancel();
@@ -831,6 +865,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
     _handPlugin?.dispose();
     _signService.dispose();
     _memberController.dispose();
+    _newLabelController.dispose();
     super.dispose();
   }
 
@@ -1139,6 +1174,9 @@ class _CaptureScreenState extends State<CaptureScreen> {
   }
 
   Widget _buildRecordPanel() {
+    final bool isKnownLabel = _signService.labels.contains(_recordLabel);
+    final String newLabelPreview = _normalizeNewLabel(_newLabelController.text);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1197,7 +1235,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
                 color: Colors.black45,
                 alignment: Alignment.center,
                 child: Text(
-                  _displayLabel(_recordLabel),
+                  '${_displayLabel(_recordLabel)}'
+                  '${isKnownLabel ? '' : '  ⚠ NEW'}',
                   style: const TextStyle(
                     color: Colors.yellowAccent,
                     fontSize: 15,
@@ -1239,6 +1278,85 @@ class _CaptureScreenState extends State<CaptureScreen> {
             ),
           ],
         ),
+        const SizedBox(height: 6),
+        // 🆕 Type a new label (not yet in labels.json)
+        GestureDetector(
+          onTap: () => setState(() {
+            _showNewLabelField = !_showNewLabelField;
+            if (!_showNewLabelField) _newLabelController.clear();
+          }),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.white12,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              _showNewLabelField
+                  ? '▲ Cancel new label'
+                  : '＋ Type new label (not in list)',
+              style: const TextStyle(
+                color: Colors.amber,
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+              ),
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+        if (_showNewLabelField) ...[
+          const SizedBox(height: 4),
+          TextField(
+            controller: _newLabelController,
+            autofocus: true,
+            maxLength: kMaxLabelLen,
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(
+              isDense: true,
+              counterText: '',
+              hintText: 'e.g. NEW SIGN (auto UPPER + _)',
+              hintStyle: TextStyle(color: Colors.white38, fontSize: 10),
+              contentPadding: EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _applyNewLabel(),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            'Will save as: $newLabelPreview',
+            style: const TextStyle(
+              color: Colors.cyanAccent,
+              fontSize: 10,
+              fontWeight: FontWeight.bold,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 3),
+          GestureDetector(
+            onTap: _applyNewLabel,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 7),
+              decoration: BoxDecoration(
+                color: Colors.deepOrange,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: const Text(
+                '✓ USE THIS LABEL',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         // START 4s COUNTDOWN (primary)
         GestureDetector(
@@ -1496,7 +1614,6 @@ class _HandPainter extends CustomPainter {
       }
 
       if (showFullHand) {
-        // ── FULL: 21 pts + skeleton ──
         for (final c in _connections) {
           canvas.drawLine(pts[c[0]], pts[c[1]], linePaint);
         }
@@ -1511,7 +1628,6 @@ class _HandPainter extends CustomPainter {
           if (isTip) canvas.drawCircle(pts[i], 1.5, whitePaint);
         }
       } else {
-        // ── MINIMAL: wrist + 5 fingertips only ──
         for (final idx in _minimalIndices) {
           canvas.drawCircle(pts[idx], 4.0, tipPaint);
           canvas.drawCircle(pts[idx], 1.5, whitePaint);
