@@ -772,22 +772,58 @@ class _CaptureScreenState extends State<CaptureScreen> {
     }
   }
 
+  /// 🆕 Undo the LAST clip of the CURRENTLY SELECTED label (not the newest
+  /// overall). Only that label's last block is removed from the current
+  /// camera's .txt — all other clips stay in place and keep their order.
   Future<void> _undoLastClip() async {
+    final targetLabel = _recordLabel;
     String? removedLabel;
 
     await _enqueueWrite(() async {
       final f = await _getCaptureFile();
       if (!await f.exists()) return;
       final text = await f.readAsString();
-      final startIdx = text.lastIndexOf('===CLIP_START===');
-      final endIdx = text.lastIndexOf('===CLIP_END===');
-      if (startIdx < 0 || endIdx < 0) return;
-      final block = text.substring(startIdx, endIdx + '===CLIP_END==='.length);
-      removedLabel = RegExp(
-        r'^label=(.+)$',
-        multiLine: true,
-      ).firstMatch(block)?.group(1);
-      await f.writeAsString(text.substring(0, startIdx), flush: true);
+
+      const startMark = '===CLIP_START===';
+      const endMark = '===CLIP_END===';
+      final labelRe = RegExp(r'^label=(.+)$', multiLine: true);
+
+      // Walk backwards through CLIP_START markers; take the first COMPLETE
+      // block whose label == the selected label.
+      int searchFrom = text.length;
+      int? cutStart;
+      int? cutEnd;
+
+      while (searchFrom > 0) {
+        final s = text.lastIndexOf(startMark, searchFrom - 1);
+        if (s < 0) break;
+
+        final e = text.indexOf(endMark, s);
+        if (e >= 0) {
+          int blockEnd = e + endMark.length;
+          // Include the trailing newline if present (keeps the file tidy).
+          if (blockEnd < text.length && text[blockEnd] == '\r') blockEnd++;
+          if (blockEnd < text.length && text[blockEnd] == '\n') blockEnd++;
+
+          final block = text.substring(s, blockEnd);
+          final lbl = labelRe.firstMatch(block)?.group(1)?.trim();
+          if (lbl == targetLabel.trim()) {
+            cutStart = s;
+            cutEnd = blockEnd;
+            removedLabel = targetLabel;
+            break;
+          }
+        }
+        searchFrom = s;
+      }
+
+      if (cutStart == null || cutEnd == null) return;
+
+      // Remove ONLY that block; keep everything before and after intact.
+      await f.writeAsString(
+        text.substring(0, cutStart) + text.substring(cutEnd),
+        flush: true,
+      );
     });
 
     if (removedLabel != null) {
@@ -796,14 +832,24 @@ class _CaptureScreenState extends State<CaptureScreen> {
         (_recordCounts[removedLabel] ?? 0) - 1,
       );
       _recordClipCounter = math.max(0, _recordClipCounter - 1);
-    }
 
-    if (mounted) {
-      setState(() {});
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '↩️ Undid last ${_displayLabel(removedLabel!)} clip  '
+              '(${_recordCounts[removedLabel] ?? 0} left)',
+            ),
+            duration: const Duration(milliseconds: 900),
+          ),
+        );
+      }
+    } else if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('↩️ Undid last clip'),
-          duration: Duration(milliseconds: 800),
+        SnackBar(
+          content: Text('No ${_displayLabel(targetLabel)} clips to undo'),
+          duration: const Duration(milliseconds: 900),
         ),
       );
     }
