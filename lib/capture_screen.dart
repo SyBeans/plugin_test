@@ -133,6 +133,10 @@ class _CaptureScreenState extends State<CaptureScreen> {
   String _normalizeNewLabel(String raw) =>
       raw.trim().toUpperCase().replaceAll(RegExp(r'\s+'), '_');
 
+  /// 🆕 Counter key = trimmed label. Fixes `"NINE "` (trailing space in
+  /// labels.json) vs `"NINE"` from the file scan. Everything else is unaffected.
+  String _countKey(String label) => label.trim();
+
   @override
   void initState() {
     super.initState();
@@ -723,7 +727,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
   void _saveClip(String label, List<List<double>> sequence, String trigger) {
     final clipIndex = _recordClipCounter + 1;
     _recordClipCounter = clipIndex;
-    _recordCounts[label] = (_recordCounts[label] ?? 0) + 1;
+    final key = _countKey(label);
+    _recordCounts[key] = (_recordCounts[key] ?? 0) + 1;
 
     final memberAtSave = _memberName;
     final cam = _isFrontCamera ? 'front' : 'back';
@@ -764,7 +769,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
         SnackBar(
           content: Text(
             '💾 #$clipIndex  ${_displayLabel(label)}  '
-            '(${_recordCounts[label]} total)',
+            '(${_recordCounts[key]} total)',
           ),
           duration: const Duration(milliseconds: 900),
         ),
@@ -827,10 +832,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
     });
 
     if (removedLabel != null) {
-      _recordCounts[removedLabel!] = math.max(
-        0,
-        (_recordCounts[removedLabel] ?? 0) - 1,
-      );
+      final key = _countKey(removedLabel!);
+      _recordCounts[key] = math.max(0, (_recordCounts[key] ?? 0) - 1);
       _recordClipCounter = math.max(0, _recordClipCounter - 1);
 
       if (mounted) {
@@ -839,7 +842,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
           SnackBar(
             content: Text(
               '↩️ Undid last ${_displayLabel(removedLabel!)} clip  '
-              '(${_recordCounts[removedLabel] ?? 0} left)',
+              '(${_recordCounts[key] ?? 0} left)',
             ),
             duration: const Duration(milliseconds: 900),
           ),
@@ -1286,6 +1289,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
   Widget _buildRecordPanel() {
     final bool isKnownLabel = _signService.labels.contains(_recordLabel);
     final String newLabelPreview = _normalizeNewLabel(_newLabelController.text);
+    final int currentLabelCount = _recordCounts[_countKey(_recordLabel)] ?? 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1597,7 +1601,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
         const SizedBox(height: 8),
         // Counter + path
         Text(
-          'this label: ${_recordCounts[_recordLabel] ?? 0}   ·   total: $_recordClipCounter',
+          'this label: $currentLabelCount   ·   total: $_recordClipCounter',
           style: const TextStyle(
             color: Colors.white,
             fontSize: 12,
